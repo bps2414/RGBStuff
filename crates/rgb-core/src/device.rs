@@ -171,6 +171,10 @@ pub trait RgbDevice: Send {
         self.apply_frame(&vec![color; count])
     }
     fn reconnect(&mut self) -> bool;
+    /// Repeat the last successful live frame while idle, instead of settling it.
+    fn live_refresh_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Called once when no new frame arrived for a moment (the lighting is
     /// holding still). Drivers can commit a persistent hardware mode here
     /// instead of on every frame.

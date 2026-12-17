@@ -22,13 +22,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-24292f" alt="MIT license"></a>
 </p>
 
-## What's new in 1.0.0
+## What's new in 1.0.1
+
+**Aula F75 HE.** RGBStuff now refreshes per-key colors over USB during still scenes to prevent brief blackouts.
 
 **Keep Ambilight on while gaming.** Auto Eco activates for games such as Valorant, Roblox and CS2 or under sustained CPU load. Minimizing Studio pauses the preview while your lights keep running.
 
 Over 12 seconds of simulated motion, color processing took **138 ms in Eco** versus **387 ms in 0.4.0**, a 64% reduction for this step. [Compare all three modes and see profile changes](CHANGELOG.md#english).
 
-**Already using 0.4.0?** Open **Settings → Updates → Check now** or [download 1.0.0](https://github.com/bps2414/RGBStuff/releases/tag/v1.0.0). Migration backs up your previous settings.
+**Already using 0.4.0?** Open **Settings → Updates → Check now** or [download 1.0.1](https://github.com/bps2414/RGBStuff/releases/tag/v1.0.1). Migration backs up your previous settings.
 
 ![RGBStuff Studio with the Synthwave preset applied](docs/images/studio-effects.png)
 

@@ -1,3 +1,11 @@
+# RGBStuff 1.0.1
+
+[Download](https://github.com/bps2414/RGBStuff/releases/tag/v1.0.1) · [Diff](https://github.com/bps2414/RGBStuff/compare/v1.0.0...v1.0.1)
+
+**Português** — Para evitar apagões no Aula F75 HE via USB, o RGBStuff reenvia as cores por tecla após 250 ms sem novos quadros. Isso mantém o Ambilight ativo em cenas paradas. Cor uniforme, desligamento e animações do firmware continuam com o comportamento anterior.
+
+**English** — To prevent brief blackouts on the wired Aula F75 HE, RGBStuff resends per-key colors after 250 ms without a new frame. This keeps Ambilight streaming during still scenes. Solid colors, lights off and firmware animations retain their previous behavior.
+
 # RGBStuff 1.0.0
 
 [Português](#português) · [English](#english) · [Download](https://github.com/bps2414/RGBStuff/releases/tag/v1.0.0) · [Diff](https://github.com/bps2414/RGBStuff/compare/v0.4.0...v1.0.0)

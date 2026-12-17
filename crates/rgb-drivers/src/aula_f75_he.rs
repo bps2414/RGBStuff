@@ -337,6 +337,13 @@ impl RgbDevice for AulaF75HeDriver {
         res
     }
 
+    fn live_refresh_interval(&self) -> Option<std::time::Duration> {
+        // Only the wired RAM stream needs refreshing. Uniform frames must
+        // settle to static/off, and the 32-byte path writes custom LED data.
+        (self.report_len == 64 && self.settle_color.is_none() && self.last_uniform.is_none())
+            .then_some(std::time::Duration::from_millis(250))
+    }
+
     fn settle(&mut self) -> Result<(), DriverError> {
         match self.settle_color.take() {
             Some(c) if self.device.is_some() && self.last_uniform != Some(c) => {

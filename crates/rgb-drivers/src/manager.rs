@@ -84,22 +84,28 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 let mut unsettled = false;
+                let mut refresh = None;
                 let mut retry_secs = 2;
                 loop {
                     let frame = {
                         let mut slot = lock(&mb.frame);
                         loop {
                             if let Some(f) = slot.take() {
+                                refresh = None;
                                 break Some(f);
                             }
                             if unsettled {
                                 let (s, timeout) = mb
                                     .ready
-                                    .wait_timeout(slot, SETTLE_AFTER)
+                                    .wait_timeout_while(
+                                        slot,
+                                        refresh.as_ref().map_or(SETTLE_AFTER, |(delay, _)| *delay),
+                                        |pending| pending.is_none(),
+                                    )
                                     .unwrap_or_else(|e| e.into_inner());
                                 slot = s;
                                 if timeout.timed_out() && slot.is_none() {
-                                    break None;
+                                    break refresh.take().map(|(_, job)| job);
                                 }
                             } else {
                                 slot = mb.ready.wait(slot).unwrap_or_else(|e| e.into_inner());
@@ -107,6 +113,7 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
                         }
                     };
                     let started = std::time::Instant::now();
+                    let mut interval = None;
                     let result = match &frame {
                         None => {
                             unsettled = false;
@@ -118,7 +125,10 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
                         }
                         Some(Job::Frame(colors)) => {
                             unsettled = true;
-                            lock(&drv).apply_frame(colors)
+                            let mut driver = lock(&drv);
+                            let result = driver.apply_frame(colors);
+                            interval = driver.live_refresh_interval();
+                            result
                         }
                     };
                     let mut stats = lock(&mb.stats);
@@ -143,6 +153,8 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
                         retry_secs = 2;
                         stats.writes += 1;
                         stats.error = None;
+                        // Reuse the job without copying its colors. New work always wins.
+                        refresh = interval.zip(frame);
                     }
                 }
             });
