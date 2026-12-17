@@ -22,7 +22,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-24292f" alt="Licença MIT"></a>
 </p>
 
-![RGBStuff Studio com a cena Synthwave aplicada](docs/images/studio-effects.png)
+## Novidades da 1.0.0
+
+**Jogue com o Ambilight ligado.** O modo Econômico entra automaticamente em jogos como Valorant, Roblox e CS2 ou quando a CPU fica sobrecarregada. Ao minimizar o Studio, a prévia pausa e as luzes continuam funcionando.
+
+Em 12 segundos de movimento simulado, o cálculo das cores levou **138 ms no Econômico**, contra **387 ms na 0.4.0**. São 64% menos tempo nessa etapa. [Veja os resultados dos três modos e as mudanças nos perfis](CHANGELOG.md).
+
+**Já usa a 0.4.0?** Abra **Configurações → Atualizações → Procurar agora** ou [baixe a 1.0.0](https://github.com/bps2414/RGBStuff/releases/tag/v1.0.0). A migração cria uma cópia da configuração antiga.
+
+![RGBStuff Studio com o preset Synthwave aplicado](docs/images/studio-effects.png)
 
 ## Por que o RGBStuff
 
