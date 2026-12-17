@@ -4,8 +4,8 @@ use crate::ene_dram_ipc::EneDramIpcDriver;
 use crate::mchose_v9::MchoseV9Driver;
 use crate::rapoo_hid::RapooHidDriver;
 use rgb_core::{
-    BatteryDevice, BatteryTelemetry, DeviceCapability, DeviceKind, DeviceSnapshot,
-    DeviceTransport, HardwareEffect, LedPoint, Rgb, RgbDevice,
+    BatteryDevice, BatteryTelemetry, DeviceCapability, DeviceKind, DeviceSnapshot, DeviceTransport,
+    HardwareEffect, LedPoint, Rgb, RgbDevice,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,30 @@ enum Job {
 struct Mailbox {
     frame: Mutex<Option<Job>>,
     ready: Condvar,
+    stats: Mutex<OutputStats>,
+}
+
+#[derive(Default)]
+struct OutputStats {
+    writes: u64,
+    errors: u64,
+    last_us: u128,
+    error: Option<String>,
+}
+
+fn describe(dev: &dyn RgbDevice) -> DeviceSnapshot {
+    DeviceSnapshot {
+        id: dev.id().to_string(),
+        name: dev.name().to_string(),
+        kind: dev.kind(),
+        transport: dev.transport(),
+        vid_pid: dev.vid_pid().to_string(),
+        connected: dev.is_connected(),
+        status_note: dev.status_note(),
+        capabilities: vec![DeviceCapability::Rgb],
+        zones: dev.zones(),
+        telemetry: None,
+    }
 }
 
 /// Owns one RGB driver on its own output thread, so a slow bus (per-key HID with
@@ -37,12 +61,14 @@ pub struct DeviceWorker<T: RgbDevice + 'static> {
     mailbox: Arc<Mailbox>,
     id: String,
     points: Vec<LedPoint>,
+    snapshot: Mutex<DeviceSnapshot>,
 }
 
 impl<T: RgbDevice + 'static> DeviceWorker<T> {
     fn spawn(driver: T) -> Self {
         let id = driver.id().to_string();
         let points = driver.local_led_points();
+        let snapshot = Mutex::new(describe(&driver));
         let driver = Arc::new(Mutex::new(driver));
         let mailbox = Arc::new(Mailbox::default());
         let (drv, mb) = (Arc::clone(&driver), Arc::clone(&mailbox));
@@ -71,34 +97,65 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
                             }
                         }
                     };
-                    let failed = match frame {
+                    let started = std::time::Instant::now();
+                    let result = match &frame {
                         None => {
                             unsettled = false;
-                            let _ = lock(&drv).settle();
-                            continue;
+                            lock(&drv).settle()
                         }
                         Some(Job::Hardware(fx)) => {
                             unsettled = false;
-                            lock(&drv).apply_hardware_effect(&fx).is_err()
+                            lock(&drv).apply_hardware_effect(fx)
                         }
-                        Some(Job::Frame(frame)) => {
+                        Some(Job::Frame(colors)) => {
                             unsettled = true;
-                            lock(&drv).apply_frame(&frame).is_err()
+                            lock(&drv).apply_frame(colors)
                         }
                     };
-                    if failed {
-                        // Unplugged or busy: drivers reconnect inside apply_frame, so
-                        // retrying every frame would enumerate HID 60 times a second.
+                    let mut stats = lock(&mb.stats);
+                    stats.last_us = started.elapsed().as_micros();
+                    if let Err(err) = result {
+                        stats.errors += 1;
+                        stats.error = Some(err.to_string());
+                        drop(stats);
+                        unsettled = false;
+                        // Retry a static job as well, unless a newer command superseded it.
                         std::thread::sleep(std::time::Duration::from_secs(2));
+                        let mut slot = lock(&mb.frame);
+                        if slot.is_none() {
+                            *slot = frame;
+                        }
+                    } else if frame.is_some() {
+                        stats.writes += 1;
+                        stats.error = None;
                     }
                 }
             });
         Self {
             driver,
             mailbox,
+            snapshot,
             id,
             points,
         }
+    }
+
+    fn snapshot(&self) -> DeviceSnapshot {
+        let mut cached = lock(&self.snapshot);
+        if let Ok(driver) = self.driver.try_lock() {
+            *cached = describe(&*driver);
+        }
+        let mut result = cached.clone();
+        let stats = lock(&self.mailbox.stats);
+        if let Some(err) = &stats.error {
+            result.status_note = err.clone();
+            result.connected = false;
+        }
+        result.status_note.push_str(&format!(
+            " · {} tx / {} err · {} µs",
+            stats.writes, stats.errors, stats.last_us
+        ));
+        result
     }
 
     fn submit(&self, colors: &[Rgb]) {
@@ -211,7 +268,10 @@ impl DeviceManager {
             ),
             PeripheralMeta::of(
                 &mchose,
-                vec![DeviceCapability::Battery, DeviceCapability::PeripheralConfig],
+                vec![
+                    DeviceCapability::Battery,
+                    DeviceCapability::PeripheralConfig,
+                ],
             ),
         ];
         let batteries = Arc::new(Batteries {
@@ -279,21 +339,9 @@ impl DeviceManager {
 
     pub fn snapshots(&self) -> Vec<DeviceSnapshot> {
         let mut out = Vec::with_capacity(5);
-        let rgb = |dev: &dyn RgbDevice| DeviceSnapshot {
-            id: dev.id().to_string(),
-            name: dev.name().to_string(),
-            kind: dev.kind(),
-            transport: dev.transport(),
-            vid_pid: dev.vid_pid().to_string(),
-            connected: dev.is_connected(),
-            status_note: dev.status_note(),
-            capabilities: vec![DeviceCapability::Rgb],
-            zones: dev.zones(),
-            telemetry: None,
-        };
-        out.push(self.aura.with(|d| rgb(d)));
-        out.push(self.ram.with(|d| rgb(d)));
-        out.push(self.aula.with(|d| rgb(d)));
+        out.push(self.aura.snapshot());
+        out.push(self.ram.snapshot());
+        out.push(self.aula.snapshot());
 
         let cache = lock(&self.batteries.cache);
         for meta in &self.peripherals {

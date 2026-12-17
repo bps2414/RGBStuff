@@ -289,7 +289,7 @@ impl PawnIoSmbusSession {
         };
         let mut found = Vec::new();
         for port in [0i64, 1i64] {
-            let prev_port = self.select_port(port).ok();
+            let Ok(prev_port) = self.select_port(port) else { continue };
             for addr in 0x70u8..=0x77u8 {
                 if found.iter().any(|d: &DetectedEneDimm| d.addr == addr) {
                     continue;
@@ -372,10 +372,8 @@ impl PawnIoSmbusSession {
                     direct_initialized: false,
                 });
             }
-            if let Some(old) = prev_port
-                && old >= 0
-            {
-                let _ = self.select_port(old);
+            if prev_port >= 0 && self.select_port(prev_port).is_err() {
+                break;
             }
             if !found.is_empty() {
                 break;
@@ -385,8 +383,15 @@ impl PawnIoSmbusSession {
     }
 
     pub fn write_dimm_direct(&self, dimm: &mut DetectedEneDimm, leds: &[Rgb]) -> Result<(), String> {
+        self.write_changed(dimm, leds, &[])
+    }
+
+    fn write_changed(&self, dimm: &mut DetectedEneDimm, leds: &[Rgb], previous: &[Rgb]) -> Result<(), String> {
+        if dimm.direct_initialized && leds == previous {
+            return Ok(());
+        }
         let _mutex = GlobalSmbusMutex::acquire(250)?;
-        let prev_port = self.select_port(dimm.port).ok();
+        let prev_port = self.select_port(dimm.port)?;
 
         let res = (|| -> Result<(), String> {
             if !dimm.direct_initialized {
@@ -396,6 +401,9 @@ impl PawnIoSmbusSession {
             }
             let count = dimm.led_count.min(leds.len()).min(16);
             for (i, c) in leds.iter().take(count).enumerate() {
+                if previous.get(i) == Some(c) {
+                    continue;
+                }
                 let rbg = encode_ene_rbg(*c);
                 self.ene_register_write_block(
                     dimm.addr,
@@ -406,10 +414,8 @@ impl PawnIoSmbusSession {
             Ok(())
         })();
 
-        if let Some(old) = prev_port
-            && old >= 0
-        {
-            let _ = self.select_port(old);
+        if prev_port >= 0 {
+            self.select_port(prev_port)?;
         }
         res
     }
@@ -451,7 +457,7 @@ impl EneDramIpcDriver {
             pawnio_version: None,
             service_connected: false,
             status: "Initializing PawnIO SMBus".into(),
-            last_frame: vec![Rgb::BLACK; 16],
+            last_frame: Vec::new(),
         };
         let _ = drv.reconnect();
         drv
@@ -612,34 +618,36 @@ impl RgbDevice for EneDramIpcDriver {
     }
 
     fn apply_frame(&mut self, colors: &[Rgb]) -> Result<(), DriverError> {
-        self.last_frame = colors.to_vec();
         if let Some(session) = &self.direct_session
             && !self.dimms.is_empty()
         {
-            let mut offset = 0usize;
+            let mut offset = 0;
             for dimm in &mut self.dimms {
-                let n = dimm.led_count.max(1);
-                let slice: Vec<Rgb> = (0..n)
-                    .map(|i| {
-                        colors
-                            .get(offset + i)
-                            .or_else(|| colors.last())
-                            .copied()
-                            .unwrap_or(Rgb::BLACK)
-                    })
-                    .collect();
+                let n = dimm.led_count.clamp(1, 16);
+                let mut frame = [Rgb::BLACK; 16];
+                for (i, led) in frame[..n].iter_mut().enumerate() {
+                    *led = colors.get(offset + i).or(colors.last()).copied().unwrap_or(Rgb::BLACK);
+                }
+                let previous = self.last_frame.get(offset..offset + n).unwrap_or_default();
+                if let Err(error) = session.write_changed(dimm, &frame[..n], previous) {
+                    // The bus may have accepted only a prefix. Resend everything on retry.
+                    self.last_frame.clear();
+                    dimm.direct_initialized = false;
+                    return Err(DriverError::ServiceUnavailable(error));
+                }
                 offset += n;
-                let _ = session.write_dimm_direct(dimm, &slice);
             }
+            self.last_frame.clear();
+            self.last_frame.extend_from_slice(colors);
             return Ok(());
         }
 
-        // Fallback to elevated Named Pipe service if direct PawnIO handle was unavailable.
-        let _ = self.send_pipe_frame(colors);
-        Ok(())
+        self.send_pipe_frame(colors)
     }
 
     fn reconnect(&mut self) -> bool {
+        self.last_frame.clear();
+        self.service_connected = false;
         self.direct_session = None;
         self.dimms.clear();
 
