@@ -17,6 +17,10 @@ pub struct EffectState {
     last_kind: Option<EffectKind>,
     /// Smoothed ambilight canvas (RGB, 0..=255 as f32).
     ambient: Vec<f32>,
+    ambient_source: Vec<u8>,
+    ambient_target: Vec<u8>,
+    ambient_scale: u8,
+    ambient_settled: bool,
     /// Scratch buffers for the blurred, letterbox-cropped screen.
     blur: Vec<f32>,
     blur_tmp: Vec<f32>,
@@ -496,7 +500,7 @@ fn render_snowfall(canvas: &mut Canvas2D, params: &EffectParams, time_secs: f32)
     let primary = rgb_f(params.primary_color);
     let secondary = rgb_f(params.secondary_color);
 
-    let flakes: Vec<(f32, f32, f32, f32)> = (0..count)
+    let flakes = (0..count)
         .map(|i| {
             let fall = 0.6 + 0.8 * hash3(i, 2, 9);
             let t = time_secs * speed * fall + hash3(i, 3, 9);
@@ -507,21 +511,34 @@ fn render_snowfall(canvas: &mut Canvas2D, params: &EffectParams, time_secs: f32)
             let r = (0.03 + 0.03 * hash3(i, 5, 9)) * size.clamp(0.5, 2.0);
             let twinkle = 0.7 + 0.3 * (time_secs * 3.0 + i as f32 * 1.7).sin();
             (x, y, r, twinkle)
-        })
-        .collect();
+        });
 
-    for_each_pixel(canvas, |nx, ny| {
-        let mut c = scale3(secondary, 0.06 + 0.12 * ny);
-        for &(x, y, r, tw) in &flakes {
-            let d2 = (nx - x).powi(2) + (ny - y).powi(2);
-            if d2 > r * r * 9.0 {
-                continue;
-            }
-            let g = (-d2 / (r * r)).exp() * tw;
-            c = mix(c, primary, g.min(1.0));
+    let w = canvas.width.saturating_sub(1).max(1) as f32;
+    let h = canvas.height.saturating_sub(1).max(1) as f32;
+    for y in 0..canvas.height {
+        let bg = to_rgb(scale3(secondary, 0.06 + 0.12 * y as f32 / h));
+        for x in 0..canvas.width {
+            canvas.set_pixel(x, y, bg);
         }
-        c
-    });
+    }
+    // Only pixels within three radii can see a flake.
+    for (x, y, r, tw) in flakes {
+        let x0 = ((x - 3.0 * r) * w / aspect) as usize;
+        let x1 = (((x + 3.0 * r) * w / aspect).ceil() as usize).min(canvas.width - 1);
+        let y0 = ((y - 3.0 * r) * h) as usize;
+        let y1 = (((y + 3.0 * r) * h).ceil() as usize).min(canvas.height - 1);
+        for iy in y0..=y1 {
+            let dy = iy as f32 / h - y;
+            for ix in x0..=x1 {
+                let d2 = (ix as f32 / w * aspect - x).powi(2) + dy * dy;
+                if d2 <= r * r * 9.0 {
+                    let g = (-d2 / (r * r)).exp() * tw;
+                    let prev = rgb_f(canvas.get_pixel(ix, iy));
+                    canvas.set_pixel(ix, iy, to_rgb(mix(prev, primary, g.min(1.0))));
+                }
+            }
+        }
+    }
 }
 
 /// Gentle rain: light streaks falling along the angle in many lanes.
@@ -777,13 +794,26 @@ fn render_ambilight(
 ) {
     let n = canvas.pixels.len();
     if switched || state.ambient.len() != n {
+        state.ambient_source.clear();
         // Start from whatever was on the LEDs so switching in is a crossfade.
         state.ambient = canvas.pixels.iter().map(|&v| v as f32).collect();
     }
 
     match input.screen_frame {
         Some((sw, sh, data)) if sw > 1 && sh > 1 && data.len() >= sw * sh * 3 => {
-            build_ambient_target(canvas, params, sw, sh, data, state);
+            if switched || state.ambient_target.len() != n
+                || state.ambient_source != data || state.ambient_scale != params.scale
+            {
+                build_ambient_target(canvas, params, sw, sh, data, state);
+                state.ambient_source.clear();
+                state.ambient_source.extend_from_slice(data);
+                state.ambient_target.clone_from(&canvas.pixels);
+                state.ambient_scale = params.scale;
+            } else if state.ambient_settled {
+                return;
+            } else {
+                canvas.pixels.copy_from_slice(&state.ambient_target);
+            }
         }
         // Capture not ready yet (or lost for a moment): hold the current colors.
         // Never fall back to an animated effect, the LEDs would drift on their own.
@@ -794,6 +824,7 @@ fn render_ambilight(
         }
     }
 
+    state.ambient_settled = true;
     // Temporal smoothing, per LED so the color travels in a straight line.
     // Speed slider = base time constant (~350 ms → ~30 ms). The constant shrinks
     // with the size of the change: a scene cut lands in a few frames (fast but
@@ -810,6 +841,11 @@ fn render_ambilight(
             .abs()
             .max((target[1] - s[1]).abs())
             .max((target[2] - s[2]).abs());
+        if diff < 0.5 {
+            s.copy_from_slice(&target);
+            continue;
+        }
+        state.ambient_settled = false;
         let tau_eff = tau / (1.0 + diff / 48.0);
         let a = 1.0 - (-dt / tau_eff).exp();
         for c in 0..3 {

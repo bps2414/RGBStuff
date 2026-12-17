@@ -39,7 +39,11 @@ impl BusFramePacer {
     }
 
     pub fn mark_sent(&mut self, device_id: &str, now: Instant) {
-        self.last_sent.insert(device_id.to_string(), now);
+        if let Some(last) = self.last_sent.get_mut(device_id) {
+            *last = now;
+        } else {
+            self.last_sent.insert(device_id.to_string(), now);
+        }
     }
 
     pub fn clear(&mut self, device_id: &str) {
@@ -68,8 +72,12 @@ impl DirtyFrameTracker {
     }
 
     pub fn record(&mut self, device_id: &str, frame: &[Rgb]) {
-        self.last_frames
-            .insert(device_id.to_string(), frame.to_vec());
+        if let Some(last) = self.last_frames.get_mut(device_id) {
+            last.clear();
+            last.extend_from_slice(frame);
+        } else {
+            self.last_frames.insert(device_id.to_string(), frame.to_vec());
+        }
     }
 
     pub fn invalidate(&mut self, device_id: &str) {

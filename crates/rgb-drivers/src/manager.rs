@@ -29,6 +29,7 @@ struct Mailbox {
     frame: Mutex<Option<Job>>,
     ready: Condvar,
     stats: Mutex<OutputStats>,
+    unavailable: AtomicBool,
 }
 
 #[derive(Default)]
@@ -75,7 +76,15 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
         let _ = std::thread::Builder::new()
             .name(format!("rgb-out-{id}"))
             .spawn(move || {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // Game threads get first use of a busy core. Each output consumes the newest job.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 let mut unsettled = false;
+                let mut retry_secs = 2;
                 loop {
                     let frame = {
                         let mut slot = lock(&mb.frame);
@@ -113,19 +122,25 @@ impl<T: RgbDevice + 'static> DeviceWorker<T> {
                         }
                     };
                     let mut stats = lock(&mb.stats);
-                    stats.last_us = started.elapsed().as_micros();
+                    if frame.is_some() {
+                        stats.last_us = started.elapsed().as_micros();
+                    }
                     if let Err(err) = result {
+                        mb.unavailable.store(true, Ordering::Relaxed);
                         stats.errors += 1;
                         stats.error = Some(err.to_string());
                         drop(stats);
                         unsettled = false;
                         // Retry a static job as well, unless a newer command superseded it.
-                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        std::thread::sleep(std::time::Duration::from_secs(retry_secs));
+                        retry_secs = (retry_secs * 2).min(16);
                         let mut slot = lock(&mb.frame);
                         if slot.is_none() {
                             *slot = frame;
                         }
                     } else if frame.is_some() {
+                        mb.unavailable.store(false, Ordering::Relaxed);
+                        retry_secs = 2;
                         stats.writes += 1;
                         stats.error = None;
                     }
@@ -309,6 +324,17 @@ impl DeviceManager {
     /// last values read.
     pub fn poll_telemetry(&mut self) {
         self.batteries.poll_in_background(false);
+    }
+
+    /// Failed workers retain their newest pending job and retry independently.
+    pub fn available(&self, id: &str) -> bool {
+        let mailbox = match id {
+            id if id == self.aura.id => &self.aura.mailbox,
+            id if id == self.ram.id => &self.ram.mailbox,
+            id if id == self.aula.id => &self.aula.mailbox,
+            _ => return false,
+        };
+        !mailbox.unavailable.load(Ordering::Relaxed)
     }
 
     pub fn local_points_for(&self, device_id: &str) -> &[LedPoint] {

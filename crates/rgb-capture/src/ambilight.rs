@@ -4,8 +4,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT, ID3D11ComputeShader,
-    ID3D11UnorderedAccessView,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT,
+    ID3D11ComputeShader, ID3D11ShaderResourceView, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::core::{PCSTR, s};
@@ -191,6 +191,7 @@ impl Drop for ScreenSampler {
 }
 
 struct Reducer {
+    input_copy: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     shader: ID3D11ComputeShader,
     texture: ID3D11Texture2D,
     view: ID3D11UnorderedAccessView,
@@ -239,6 +240,7 @@ impl Reducer {
             let texture = texture.ok_or_else(windows::core::Error::from_thread)?;
             device.CreateUnorderedAccessView(&texture, None, Some(&mut view))?;
             Ok(Self {
+                input_copy: None,
                 texture,
                 shader: shader.ok_or_else(windows::core::Error::from_thread)?,
                 view: view.ok_or_else(windows::core::Error::from_thread)?,
@@ -247,14 +249,39 @@ impl Reducer {
     }
 
     fn run(
-        &self,
+        &mut self,
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         src: &ID3D11Texture2D,
     ) -> windows::core::Result<ID3D11Texture2D> {
         let mut input = None;
         unsafe {
-            device.CreateShaderResourceView(src, None, Some(&mut input))?;
+            // A duplicated surface may lack D3D11_BIND_SHADER_RESOURCE. Keep the
+            // compatibility copy on the GPU, with one allocation per DXGI session.
+            if self.input_copy.is_none()
+                && device
+                    .CreateShaderResourceView(src, None, Some(&mut input))
+                    .is_err()
+            {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src.GetDesc(&mut desc);
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = 0;
+                let mut tex = None;
+                device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                let tex = tex.ok_or_else(windows::core::Error::from_thread)?;
+                device.CreateShaderResourceView(&tex, None, Some(&mut input))?;
+                self.input_copy = Some((
+                    tex,
+                    input.take().ok_or_else(windows::core::Error::from_thread)?,
+                ));
+            }
+            if let Some((tex, view)) = &self.input_copy {
+                ctx.CopyResource(tex, src);
+                input = Some(view.clone());
+            }
             ctx.CSSetShader(&self.shader, None);
             ctx.CSSetShaderResources(0, Some(&[input]));
             ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.view.clone())), None);
@@ -390,7 +417,7 @@ fn ensure_staging_texture(
 fn capture_one_frame(
     session: &mut DuplicationSession,
     latest: &Mutex<Option<Arc<[u8]>>>,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<FrameGuard> {
     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource: Option<IDXGIResource> = None;
 
@@ -399,13 +426,13 @@ fn capture_one_frame(
             .duplication
             .AcquireNextFrame(50, &mut frame_info, &mut resource)
     }?;
-    let _frame_guard = FrameGuard(session.duplication.clone());
+    let frame_guard = FrameGuard(session.duplication.clone());
 
     let Some(resource) = resource else {
-        return Ok(());
+        return Ok(frame_guard);
     };
     if frame_info.LastPresentTime == 0 {
-        return Ok(());
+        return Ok(frame_guard);
     }
 
     let src_tex: ID3D11Texture2D = resource.cast()?;
@@ -413,12 +440,11 @@ fn capture_one_frame(
     unsafe { src_tex.GetDesc(&mut desc) };
 
     if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
-        return Ok(());
+        return Ok(frame_guard);
     }
 
-    // Some adapters expose no shader view on duplicated surfaces. Fall back once
-    // per session instead of failing capture or repeatedly trying a rejected view.
-    let src_tex = if let Some(reducer) = &session.reducer {
+    // Retain the CPU path if this device cannot run the reduction shader.
+    let src_tex = if let Some(reducer) = &mut session.reducer {
         match reducer.run(&session.device, &session.context, &src_tex) {
             Ok(small) => {
                 unsafe { small.GetDesc(&mut desc) };
@@ -468,11 +494,12 @@ fn capture_one_frame(
 
     if let Some(rgb) = frame
         && let Ok(mut guard) = latest.lock()
+        && guard.as_deref() != Some(rgb.as_slice())
     {
         *guard = Some(rgb.into());
     }
 
-    Ok(())
+    Ok(frame_guard)
 }
 
 fn run_capture_loop(
@@ -480,6 +507,12 @@ fn run_capture_loop(
     stop_flag: Arc<AtomicBool>,
     fps: Arc<AtomicU8>,
 ) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let _com = ComGuard::init_mta();
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -494,7 +527,9 @@ fn run_capture_loop(
         while !stop_flag.load(Ordering::Acquire) {
             let started = Instant::now();
             match capture_one_frame(&mut session, &latest) {
-                Ok(()) => {
+                Ok(_acquired) => {
+                    // Release immediately before the next acquire, so Windows need
+                    // not keep updating the duplication surface while we sleep.
                     let interval =
                         Duration::from_secs_f64(1.0 / fps.load(Ordering::Relaxed) as f64);
                     sleep_interruptible(&stop_flag, interval.saturating_sub(started.elapsed()));
