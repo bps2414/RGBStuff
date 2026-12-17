@@ -23,75 +23,99 @@ const RELEASE_ALPHA: f32 = 0.20;
 /// Computes `num_bands` logarithmically spaced spectrum magnitudes normalized to `0.0..=1.0`
 /// from up to `1024` mono `f32` samples using a Hann window and `rustfft`.
 pub fn compute_spectrum_bands(samples: &[f32], num_bands: usize) -> Vec<f32> {
-    if num_bands == 0 {
-        return Vec::new();
-    }
-    if samples.is_empty() {
-        return vec![0.0; num_bands];
-    }
+    Spectrum::new().bands(samples, num_bands)
+}
 
-    let window_len = samples.len().min(FFT_SIZE);
-    let input = &samples[samples.len() - window_len..];
+struct Spectrum {
+    fft: Arc<dyn rustfft::Fft<f32>>,
+    scratch: Vec<Complex<f32>>,
+    buffer: Vec<Complex<f32>>,
+    hann: Vec<f32>,
+}
 
-    if !input.iter().any(|&s| s.is_finite() && s.abs() > 1e-9) {
-        return vec![0.0; num_bands];
-    }
-
-    let mut buffer = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
-    for (i, &sample) in input.iter().enumerate() {
-        let clean = if sample.is_finite() { sample } else { 0.0 };
-        let hann = if window_len <= 1 {
-            1.0
-        } else {
-            0.5 * (1.0 - (2.0 * PI * i as f32 / (window_len - 1) as f32).cos())
-        };
-        buffer[i] = Complex::new(clean * hann, 0.0);
+impl Spectrum {
+    fn new() -> Self {
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
+        Self {
+            scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
+            buffer: vec![Complex::default(); FFT_SIZE],
+            hann: Vec::with_capacity(FFT_SIZE),
+            fft,
+        }
     }
 
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    fft.process(&mut buffer);
+    fn bands(&mut self, samples: &[f32], num_bands: usize) -> Vec<f32> {
+        if num_bands == 0 {
+            return Vec::new();
+        }
+        if samples.is_empty() {
+            return vec![0.0; num_bands];
+        }
 
-    let nyquist = FFT_SIZE / 2;
-    let norm_scale = 1.0 / ((window_len as f32).max(1.0) * 0.25);
-    let mags: Vec<f32> = (0..=nyquist)
-        .map(|k| buffer[k].norm() * norm_scale)
-        .collect();
+        let window_len = samples.len().min(FFT_SIZE);
+        let input = &samples[samples.len() - window_len..];
 
-    let min_bin = 1.0_f32;
-    let max_bin = nyquist as f32;
-    let mut bands = Vec::with_capacity(num_bands);
+        if !input.iter().any(|&s| s.is_finite() && s.abs() > 1e-9) {
+            return vec![0.0; num_bands];
+        }
 
-    for b in 0..num_bands {
-        let t0 = b as f32 / num_bands as f32;
-        let t1 = (b + 1) as f32 / num_bands as f32;
-        let f0 = min_bin * (max_bin / min_bin).powf(t0);
-        let f1 = min_bin * (max_bin / min_bin).powf(t1);
-
-        let start = (f0.floor() as usize).clamp(1, nyquist);
-        let end = (f1.ceil() as usize).clamp(start + 1, nyquist + 1);
-
-        let mut sum_sq = 0.0_f32;
-        let mut peak = 0.0_f32;
-        for &m in &mags[start..end] {
-            sum_sq += m * m;
-            if m > peak {
-                peak = m;
+        if self.hann.len() != window_len {
+            self.hann.clear();
+            self.hann.extend((0..window_len).map(|i| {
+                if window_len == 1 {
+                    1.0
+                } else {
+                    0.5 * (1.0 - (2.0 * PI * i as f32 / (window_len - 1) as f32).cos())
+                }
+            }));
+        }
+        self.buffer.fill(Complex::default());
+        for (i, &sample) in input.iter().enumerate() {
+            if sample.is_finite() {
+                self.buffer[i].re = sample * self.hann[i];
             }
         }
-        let rms = (sum_sq / (end - start) as f32).sqrt();
-        let level = 0.5 * peak + 0.5 * rms;
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+        let nyquist = FFT_SIZE / 2;
+        let norm_scale = 1.0 / ((window_len as f32).max(1.0) * 0.25);
 
-        let normalized = if level <= 1e-6 {
-            0.0
-        } else {
-            let db = 20.0 * level.log10();
-            ((db + 60.0) / 60.0).clamp(0.0, 1.0)
-        };
-        bands.push(normalized);
+        let min_bin = 1.0_f32;
+        let max_bin = nyquist as f32;
+        let mut bands = Vec::with_capacity(num_bands);
+
+        for b in 0..num_bands {
+            let t0 = b as f32 / num_bands as f32;
+            let t1 = (b + 1) as f32 / num_bands as f32;
+            let f0 = min_bin * (max_bin / min_bin).powf(t0);
+            let f1 = min_bin * (max_bin / min_bin).powf(t1);
+
+            let start = (f0.floor() as usize).clamp(1, nyquist);
+            let end = (f1.ceil() as usize).clamp(start + 1, nyquist + 1);
+
+            let mut sum_sq = 0.0_f32;
+            let mut peak = 0.0_f32;
+            for bin in &self.buffer[start..end] {
+                let m = bin.norm() * norm_scale;
+                sum_sq += m * m;
+                if m > peak {
+                    peak = m;
+                }
+            }
+            let rms = (sum_sq / (end - start) as f32).sqrt();
+            let level = 0.5 * peak + 0.5 * rms;
+
+            let normalized = if level <= 1e-6 {
+                0.0
+            } else {
+                let db = 20.0 * level.log10();
+                ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+            };
+            bands.push(normalized);
+        }
+
+        bands
     }
-
-    bands
 }
 
 /// Captures system loopback audio via WASAPI on a background thread and exposes
@@ -242,10 +266,7 @@ fn open_loopback_client() -> Result<(AudioClient, wasapi::Handle, AudioCaptureCl
     Ok((audio_client, event_handle, capture_client))
 }
 
-fn drain_stereo_f32_to_mono(
-    byte_queue: &mut VecDeque<u8>,
-    mono_ring: &mut VecDeque<f32>,
-) -> usize {
+fn drain_stereo_f32_to_mono(byte_queue: &mut VecDeque<u8>, mono_ring: &mut VecDeque<f32>) -> usize {
     const BYTES_PER_FRAME: usize = 8; // 2 channels * sizeof(f32)
     let mut frames_added = 0;
 
@@ -284,6 +305,7 @@ fn smooth_towards(smoothed: &mut [f32], target: &[f32]) {
 
 fn run_audio_loop(latest: Arc<Mutex<Vec<f32>>>, stop_flag: Arc<AtomicBool>) {
     let _com = MtaComGuard::init();
+    let mut spectrum = Spectrum::new();
     let mut smoothed = vec![0.0_f32; AUDIO_BANDS];
     let zeros = vec![0.0_f32; AUDIO_BANDS];
 
@@ -293,7 +315,7 @@ fn run_audio_loop(latest: Arc<Mutex<Vec<f32>>>, stop_flag: Arc<AtomicBool>) {
             Err(_) => {
                 smooth_towards(&mut smoothed, &zeros);
                 if let Ok(mut guard) = latest.lock() {
-                    *guard = smoothed.clone();
+                    guard.clone_from(&smoothed);
                 }
                 sleep_interruptible(&stop_flag, Duration::from_millis(500));
                 continue;
@@ -339,7 +361,7 @@ fn run_audio_loop(latest: Arc<Mutex<Vec<f32>>>, stop_flag: Arc<AtomicBool>) {
             let frames_added = drain_stereo_f32_to_mono(&mut byte_queue, &mut mono_ring);
             if frames_added > 0 {
                 let samples = mono_ring.make_contiguous();
-                let target = compute_spectrum_bands(samples, AUDIO_BANDS);
+                let target = spectrum.bands(samples, AUDIO_BANDS);
                 smooth_towards(&mut smoothed, &target);
             } else if timed_out {
                 // Loopback events pause when no audio is playing; decay bands smoothly to 0.
@@ -347,7 +369,7 @@ fn run_audio_loop(latest: Arc<Mutex<Vec<f32>>>, stop_flag: Arc<AtomicBool>) {
             }
 
             if let Ok(mut guard) = latest.lock() {
-                *guard = smoothed.clone();
+                guard.clone_from(&smoothed);
             }
         }
 
@@ -389,7 +411,10 @@ mod tests {
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap();
-        assert!(peak_val_440 > 0.5, "expected strong 440Hz peak, got {peak_val_440}");
+        assert!(
+            peak_val_440 > 0.5,
+            "expected strong 440Hz peak, got {peak_val_440}"
+        );
         assert!(
             (3..=7).contains(&peak_idx_440),
             "expected 440Hz peak in lower/mid band, got band {peak_idx_440}"
@@ -404,7 +429,10 @@ mod tests {
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap();
-        assert!(peak_val_1000 > 0.5, "expected strong 1000Hz peak, got {peak_val_1000}");
+        assert!(
+            peak_val_1000 > 0.5,
+            "expected strong 1000Hz peak, got {peak_val_1000}"
+        );
         assert!(
             peak_idx_1000 > peak_idx_440,
             "expected 1000Hz band ({peak_idx_1000}) > 440Hz band ({peak_idx_440})"

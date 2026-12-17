@@ -1,7 +1,14 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT, ID3D11ComputeShader,
+    ID3D11UnorderedAccessView,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows::core::{PCSTR, s};
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
@@ -90,10 +97,11 @@ pub fn downsample_bgra_to_rgb(
 /// Captures the primary display via DXGI Desktop Duplication on a background thread
 /// and exposes the latest downsampled `AMBILIGHT_W x AMBILIGHT_H` RGB888 frame.
 pub struct ScreenSampler {
-    latest: Arc<Mutex<Option<Vec<u8>>>>,
+    latest: Arc<Mutex<Option<Arc<[u8]>>>>,
     running: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    fps: Arc<AtomicU8>,
 }
 
 impl Default for ScreenSampler {
@@ -111,6 +119,7 @@ impl ScreenSampler {
             running: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
+            fps: Arc::new(AtomicU8::new(30)),
         }
     }
 
@@ -128,6 +137,7 @@ impl ScreenSampler {
         self.stop_flag.store(false, Ordering::Release);
         self.running.store(true, Ordering::Release);
 
+        let fps = Arc::clone(&self.fps);
         let latest = Arc::clone(&self.latest);
         let running = Arc::clone(&self.running);
         let stop_flag = Arc::clone(&self.stop_flag);
@@ -135,7 +145,7 @@ impl ScreenSampler {
         match thread::Builder::new()
             .name("rgb-capture-screen".to_string())
             .spawn(move || {
-                run_capture_loop(latest, stop_flag);
+                run_capture_loop(latest, stop_flag, fps);
                 running.store(false, Ordering::Release);
             }) {
             Ok(handle) => {
@@ -154,6 +164,13 @@ impl ScreenSampler {
             let _ = handle.join();
         }
         self.running.store(false, Ordering::Release);
+        if let Ok(mut latest) = self.latest.lock() {
+            *latest = None;
+        }
+    }
+
+    pub fn set_fps(&self, fps: u8) {
+        self.fps.store(fps.clamp(1, 60), Ordering::Relaxed);
     }
 
     /// Returns `true` while the capture worker thread is active.
@@ -162,7 +179,7 @@ impl ScreenSampler {
     }
 
     /// Returns the most recently captured `AMBILIGHT_W * AMBILIGHT_H * 3` RGB888 frame, if any.
-    pub fn latest_frame(&self) -> Option<Vec<u8>> {
+    pub fn latest_frame(&self) -> Option<Arc<[u8]>> {
         self.latest.lock().ok().and_then(|guard| guard.clone())
     }
 }
@@ -173,7 +190,84 @@ impl Drop for ScreenSampler {
     }
 }
 
+struct Reducer {
+    shader: ID3D11ComputeShader,
+    texture: ID3D11Texture2D,
+    view: ID3D11UnorderedAccessView,
+}
+
+impl Reducer {
+    fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        let source = include_bytes!("reduce.hlsl");
+        let mut code = None;
+        let mut shader = None;
+        let mut texture = None;
+        let mut view = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: AMBILIGHT_W as u32,
+            Height: AMBILIGHT_H as u32,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_0"),
+                0,
+                0,
+                &mut code,
+                None,
+            )?;
+            let code = code.ok_or_else(windows::core::Error::from_thread)?;
+            let bytes =
+                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize());
+            device.CreateComputeShader(bytes, None, Some(&mut shader))?;
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.ok_or_else(windows::core::Error::from_thread)?;
+            device.CreateUnorderedAccessView(&texture, None, Some(&mut view))?;
+            Ok(Self {
+                texture,
+                shader: shader.ok_or_else(windows::core::Error::from_thread)?,
+                view: view.ok_or_else(windows::core::Error::from_thread)?,
+            })
+        }
+    }
+
+    fn run(
+        &self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+    ) -> windows::core::Result<ID3D11Texture2D> {
+        let mut input = None;
+        unsafe {
+            device.CreateShaderResourceView(src, None, Some(&mut input))?;
+            ctx.CSSetShader(&self.shader, None);
+            ctx.CSSetShaderResources(0, Some(&[input]));
+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.view.clone())), None);
+            ctx.Dispatch(AMBILIGHT_W as u32 / 8, AMBILIGHT_H as u32 / 4, 1);
+            ctx.CSSetShaderResources(0, Some(&[None]));
+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        }
+        Ok(self.texture.clone())
+    }
+}
+
 struct DuplicationSession {
+    reducer: Option<Reducer>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
@@ -248,6 +342,7 @@ fn open_duplication_session() -> windows::core::Result<DuplicationSession> {
     let duplication: IDXGIOutputDuplication = unsafe { output1.DuplicateOutput(&device_unknown) }?;
 
     Ok(DuplicationSession {
+        reducer: Reducer::new(&device).ok(),
         device,
         context,
         duplication,
@@ -294,7 +389,7 @@ fn ensure_staging_texture(
 
 fn capture_one_frame(
     session: &mut DuplicationSession,
-    latest: &Mutex<Option<Vec<u8>>>,
+    latest: &Mutex<Option<Arc<[u8]>>>,
 ) -> windows::core::Result<()> {
     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource: Option<IDXGIResource> = None;
@@ -317,11 +412,26 @@ fn capture_one_frame(
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { src_tex.GetDesc(&mut desc) };
 
-    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-    {
+    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
         return Ok(());
     }
 
+    // Some adapters expose no shader view on duplicated surfaces. Fall back once
+    // per session instead of failing capture or repeatedly trying a rejected view.
+    let src_tex = if let Some(reducer) = &session.reducer {
+        match reducer.run(&session.device, &session.context, &src_tex) {
+            Ok(small) => {
+                unsafe { small.GetDesc(&mut desc) };
+                small
+            }
+            Err(_) => {
+                session.reducer = None;
+                src_tex
+            }
+        }
+    } else {
+        src_tex
+    };
     let staging_tex = ensure_staging_texture(session, desc.Width, desc.Height, desc.Format)?;
     let dst_res: ID3D11Resource = staging_tex.cast()?;
     let src_res: ID3D11Resource = src_tex.cast()?;
@@ -359,13 +469,17 @@ fn capture_one_frame(
     if let Some(rgb) = frame
         && let Ok(mut guard) = latest.lock()
     {
-        *guard = Some(rgb);
+        *guard = Some(rgb.into());
     }
 
     Ok(())
 }
 
-fn run_capture_loop(latest: Arc<Mutex<Option<Vec<u8>>>>, stop_flag: Arc<AtomicBool>) {
+fn run_capture_loop(
+    latest: Arc<Mutex<Option<Arc<[u8]>>>>,
+    stop_flag: Arc<AtomicBool>,
+    fps: Arc<AtomicU8>,
+) {
     let _com = ComGuard::init_mta();
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -378,9 +492,12 @@ fn run_capture_loop(latest: Arc<Mutex<Option<Vec<u8>>>>, stop_flag: Arc<AtomicBo
         };
 
         while !stop_flag.load(Ordering::Acquire) {
+            let started = Instant::now();
             match capture_one_frame(&mut session, &latest) {
                 Ok(()) => {
-                    sleep_interruptible(&stop_flag, Duration::from_millis(8));
+                    let interval =
+                        Duration::from_secs_f64(1.0 / fps.load(Ordering::Relaxed) as f64);
+                    sleep_interruptible(&stop_flag, interval.saturating_sub(started.elapsed()));
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
                 Err(err)
