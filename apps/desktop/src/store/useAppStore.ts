@@ -230,11 +230,11 @@ export const useAppStore = create<AppStore>((set, get) => {
         set({
           state: {
             ...prev,
-            config: { ...prev.config, active_profile_id: id, power_on: id !== "off" },
+            config: { ...prev.config, active_profile_id: id, power_on: true },
           },
         });
       }
-      const next = await apiSelectProfile(id);
+      const next = await queue(() => apiSelectProfile(id));
       set({ state: next });
     },
 
@@ -317,7 +317,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     updateUiPrefs: async (prefs: UiPrefs) => {
       const prev = get().state;
       if (prev) set({ state: { ...prev, config: { ...prev.config, ui: prefs } } });
-      const next = await apiUpdateUiPrefs(prefs);
+      const next = await queue(() => apiUpdateUiPrefs(prefs));
       set({ state: next });
     },
 

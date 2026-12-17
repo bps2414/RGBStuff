@@ -113,6 +113,7 @@ struct CoreRuntime {
     originals: HashMap<String, LightingProfile>,
     preview_full: bool,
     preview_visible: bool,
+    studio_minimized: bool,
     active_rule_app: Option<String>,
     night_mode_active: bool,
     battery_alert_levels: HashMap<String, BatteryAlertLevel>,
@@ -248,8 +249,12 @@ impl CoreRuntime {
         Some(p)
     }
 
+    fn preview_active(&self) -> bool {
+        !self.studio_minimized && self.preview_visible && self.preview_channel.is_some()
+    }
+
     fn has_canvas_consumer(&self) -> bool {
-        if self.preview_visible && self.preview_channel.is_some() {
+        if self.preview_active() {
             return true;
         }
         let firmware = self
@@ -372,8 +377,7 @@ impl CoreRuntime {
         } else {
             Duration::from_millis(220)
         };
-        if self.preview_visible
-            && self.preview_channel.is_some()
+        if self.preview_active()
             && (force_hardware
                 || self.last_preview.elapsed() >= interval
                 || !self.engine.should_tick(eff_cfg))
@@ -383,7 +387,7 @@ impl CoreRuntime {
     }
 
     fn publish_preview(&mut self) {
-        if !self.preview_visible {
+        if !self.preview_active() {
             return;
         }
         let Some(ch) = &self.preview_channel else {
@@ -644,10 +648,27 @@ fn open_or_focus_studio(app: &AppHandle) -> Result<(), String> {
 
     let handle = app.clone();
     win.on_window_event(move |event| {
+        // Also gate the stream natively. WebView visibility events may arrive late
+        // when minimizing with the taskbar or Win+D.
+        let minimized = match event {
+            WindowEvent::Resized(size) => Some(size.width == 0 || size.height == 0),
+            WindowEvent::Focused(true) => Some(false),
+            _ => None,
+        };
+        if let Some(minimized) = minimized
+            && let Ok(mut rt) = handle.state::<SharedState>().runtime.lock()
+            && minimized != rt.studio_minimized
+        {
+            rt.studio_minimized = minimized;
+            rt.publish_preview();
+            let _ = handle.state::<SharedState>().wake.send(());
+        }
         if let WindowEvent::Destroyed = event
             && let Ok(mut rt) = handle.state::<SharedState>().runtime.lock()
         {
             rt.preview_channel = None;
+            rt.studio_minimized = false;
+            rt.preview_visible = false;
         }
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
@@ -1035,7 +1056,11 @@ fn open_studio(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn window_minimize(win: WebviewWindow) -> Result<(), String> {
-    win.minimize().map_err(|e| e.to_string())
+    win.minimize().map_err(|e| e.to_string())?;
+    if let Ok(mut rt) = win.state::<SharedState>().runtime.lock() {
+        rt.studio_minimized = true;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1635,7 +1660,16 @@ pub fn run() {
         AppConfig::default_config_path().unwrap_or_else(|_| PathBuf::from("rgbstuff.toml"));
     let (config, save_error) = match AppConfig::load_or_default(&config_path) {
         Ok(config) => (config, None),
-        Err(err) => (AppConfig::default(), Some(err.to_string())),
+        Err(err) => {
+            // Leave the original file and the backup untouched. Never migrate the
+            // backup in place, even if the previous run stopped mid-upgrade.
+            let recovered = AppConfig::recover_backup(&config_path);
+            let message = match &recovered {
+                Some(_) => format!("config.toml.pre-v3 · {err}"),
+                None => err.to_string(),
+            };
+            (recovered.unwrap_or_default(), Some(message))
+        }
     };
     let initial_automation = config.automation.clone();
     let devices = DeviceManager::new(config.aura_argb_led_counts);
@@ -1655,6 +1689,7 @@ pub fn run() {
         originals: HashMap::new(),
         preview_full: false,
         preview_visible: false,
+        studio_minimized: false,
         engine,
         devices,
         screen_sampler: ScreenSampler::new(),

@@ -431,6 +431,16 @@ impl AppConfig {
         Ok(parsed)
     }
 
+    pub fn recover_backup(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path.with_extension("toml.pre-v3")).ok()?;
+        let mut config: Self = toml::from_str(&raw).ok()?;
+        if config.schema_version >= CURRENT_SCHEMA_VERSION || config.profiles.is_empty() {
+            return None;
+        }
+        config.migrate();
+        Some(config)
+    }
+
     /// Upgrades configs written by older versions. Returns true when anything changed.
     ///
     /// v1 shipped night mode on by default (capping everything to 25% from 23:00)

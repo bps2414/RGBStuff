@@ -364,7 +364,15 @@ const DEV_PREVIEW_STATE: BootstrapState = {
   canvas_height: 72,
 };
 
-let devState = structuredClone(DEV_PREVIEW_STATE);
+const devState = structuredClone(DEV_PREVIEW_STATE);
+const devOriginals = new Map<string, LightingProfile>();
+
+function devProfile(id: string) {
+  const p = devState.config.profiles.find((item) => item.id === id);
+  if (p && !devOriginals.has(id)) devOriginals.set(id, structuredClone(p));
+  devState.editing = !!p;
+  return p;
+}
 
 export async function apiGetBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) return structuredClone(devState);
@@ -391,7 +399,8 @@ export async function apiSetBrightness(brightness: number): Promise<BootstrapSta
 export async function apiSelectProfile(profileId: string): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     devState.config.active_profile_id = profileId;
-    devState.config.power_on = profileId !== "off";
+    devState.config.power_on = true;
+    devState.editing = devOriginals.has(profileId);
     return structuredClone(devState);
   }
   return invoke<BootstrapState>("select_profile", { profileId });
@@ -403,7 +412,7 @@ export async function apiUpdateEffect(
   profileBrightness?: number,
 ): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
-    const p = devState.config.profiles.find((x) => x.id === devState.config.active_profile_id);
+    const p = devProfile(profileId);
     if (p) {
       p.effect = effect;
       if (profileBrightness !== undefined) p.brightness = profileBrightness;
@@ -423,7 +432,7 @@ export async function apiUpdateEffect(
 
 export async function apiUpdateKeyboardFx(profileId: string, fx: KeyboardHwEffect | null): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
-    const p = devState.config.profiles.find((x) => x.id === devState.config.active_profile_id);
+    const p = devProfile(profileId);
     if (p) p.keyboard_fx = fx;
     return structuredClone(devState);
   }
@@ -433,8 +442,53 @@ export async function apiUpdateKeyboardFx(profileId: string, fx: KeyboardHwEffec
 export type ProfileAction = "new" | "copy" | "rename" | "delete" | "undo" | "save" | "preset" | "favorite" | "apply" | "remove_preset";
 
 export async function apiProfileAction(action: ProfileAction, profileId: string, value: string) {
-  if (!isTauriRuntime()) return structuredClone(devState);
-  return invoke<BootstrapState>("profile_action", { action, profileId, value });
+  if (isTauriRuntime()) return invoke<BootstrapState>("profile_action", { action, profileId, value });
+  const cfg = devState.config;
+  const current = cfg.profiles.find((p) => p.id === profileId);
+  if (!current) return structuredClone(devState);
+  const original = devOriginals.get(profileId);
+  if (action === "save" || action === "undo" || action === "copy") {
+    if (original && action !== "save") cfg.profiles[cfg.profiles.indexOf(current)] = original;
+    devOriginals.delete(profileId);
+  }
+  if (action === "rename") {
+    current.name = value;
+    if (original) original.name = value;
+  } else if (action === "delete" && cfg.profiles.length > 1 && !cfg.automation.app_rules.some((rule) => rule.profile_id === profileId)) {
+    cfg.profiles = cfg.profiles.filter((p) => p.id !== profileId);
+    cfg.active_profile_id = cfg.profiles[0].id;
+    devOriginals.delete(profileId);
+  } else if (action === "favorite") {
+    cfg.favorites = cfg.favorites.includes(value) ? cfg.favorites.filter((id) => id !== value) : [...cfg.favorites, value];
+  } else if (action === "remove_preset") {
+    cfg.presets = cfg.presets.filter((p) => p.id !== value);
+    cfg.favorites = cfg.favorites.filter((id) => id !== value);
+  } else if (action === "apply") {
+    const preset = cfg.presets.find((p) => p.id === value);
+    if (preset) {
+      devProfile(profileId);
+      Object.assign(current, structuredClone(preset), { id: current.id, name: current.name });
+      current.keyboard_fx = preset.keyboard_fx;
+      cfg.power_on = true;
+    }
+  } else if (action === "new" || action === "copy" || action === "preset") {
+    const item = structuredClone(current);
+    item.id = crypto.randomUUID();
+    item.name = value;
+    if (action === "new") {
+      item.effect.kind = "solid";
+      item.brightness = 100;
+      item.keyboard_fx = null;
+    }
+    if (action === "preset") cfg.presets.push(item);
+    else {
+      cfg.profiles.push(item);
+      cfg.active_profile_id = item.id;
+      cfg.power_on = true;
+    }
+  }
+  devState.editing = devOriginals.has(cfg.active_profile_id);
+  return structuredClone(devState);
 }
 
 export function previewMode(full: boolean, visible: boolean) {
