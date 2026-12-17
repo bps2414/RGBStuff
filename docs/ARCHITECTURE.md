@@ -3,7 +3,7 @@
 ## 1. Design Goals
 
 1. **Zero idle WebView2 memory:** Chromium/WebView2 processes should only exist while a window (`tray-popover` or `studio`) is visibly open.
-2. **Zero idle CPU for static lighting:** Static profiles (`Off`, `Solid`, `Gradient` — including the default `Gaming` profile) must apply once and sleep until configuration or focus state changes.
+2. **Static lighting on demand.** The renderer stops after applying static output. Battery telemetry, automation and optional CPU monitoring run independently.
 3. **Strict privilege separation:** Screen capture (`IDXGIOutputDuplication`), audio loopback (`WASAPI`), and UI run unprivileged in the user session (Session 1+); only SMBus RAM writes run inside an optional elevated service (`rgb-smbus-svc`).
 4. **Hardware & bus isolation:** Each device driver operates independently so disconnecting a wireless dongle never stalls motherboard or keyboard updates.
 
@@ -28,7 +28,7 @@
 - **Startup:** `tauri.conf.json` defines `"windows": []`. The app registers a `TrayIconBuilder` and spawns two Tokio tasks: `spawn_engine_loop` and `spawn_automation_loop`.
 - **Tray Popover (`tray-popover`):** Built with `.visible(false)` -> `window_vibrancy::apply_mica(&win, Some(true))` -> `move_window(Position::TrayCenter)` -> `.show()` to avoid white-flash artifacts. On `WindowEvent::Focused(false)`, calls `win.destroy()`.
 - **Studio (`studio`):** Built with custom frameless Mica titlebar. On `WindowEvent::CloseRequested`, prevents default hide and calls `win.destroy()` so WebView2 processes terminate immediately while the Rust tray daemon keeps running.
-- **Live Canvas Preview:** Uses a Tauri v2 binary `Channel<Vec<u8>>` (`subscribe_canvas_preview`) only while Studio is open; when Studio closes and `ch.send(...)` fails, `preview_channel` is automatically cleared (`None`).
+- **Live Canvas Preview.** A binary Tauri channel sends complete RGB frames only to the visible Canvas tab. Other visible Studio tabs receive an RGB accent and hidden windows receive no stream.
 
 ---
 
@@ -52,7 +52,7 @@ Every `addr` byte is checked by `rgb_drivers::validate_smbus_address(addr)` befo
 ## 5. Demand-Driven Capture & Focus Rules
 
 `CoreRuntime::sync_capture_providers()` inspects `config.power_on` and the active profile's `EffectKind`:
-- `ScreenSampler::start()` runs **only** when `power_on && effect == Ambilight`; otherwise `ScreenSampler::stop()` joins the thread and releases all DXGI/D3D11 COM interfaces.
+- Screen capture runs for Ambilight when visible output needs it. A D3D11 compute shader reduces desktop frames to 64×36 before CPU readback, with CPU fallback if GPU reduction fails. The last matching target is reused during temporal smoothing.
 - `AudioSpectrumSampler::start()` runs **only** when `power_on && effect == AudioSpectrum`; otherwise `AudioSpectrumSampler::stop()` shuts down WASAPI capture.
 
-`AutomationWatcher` filters out transient system/UI executables via `is_ignored_transient_exe()` (including `rgbstuff-desktop.exe`, `searchhost.exe`, `shellexperiencehost.exe`, `lockapp.exe`) so interacting with RGBStuff or the Start menu does not cancel an active rule like `feathertune.exe → ambilight`.
+`AutomationWatcher` filters out transient system/UI executables via `is_ignored_transient_exe()` (including `rgbstuff.exe`, `rgbstuff-desktop.exe`, `searchhost.exe`, `shellexperiencehost.exe`, `lockapp.exe`) so interacting with RGBStuff or the Start menu does not cancel an active rule like `feathertune.exe → ambilight`.
