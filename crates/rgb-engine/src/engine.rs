@@ -22,6 +22,8 @@ pub struct LightingEngine {
     effect_state: EffectState,
     /// Latest CPU usage `0..=1`, set by the caller for `CpuLoad`.
     pub cpu_load: f32,
+    pub brightness_limit: u8,
+    points: std::collections::HashMap<String, (DevicePlacement, Vec<LedPoint>)>,
 }
 
 impl Default for LightingEngine {
@@ -46,12 +48,15 @@ impl LightingEngine {
             static_applied: false,
             effect_state: EffectState::new(),
             cpu_load: 0.0,
+            brightness_limit: 100,
+            points: Default::default(),
         }
     }
 
     pub fn mark_needs_apply(&mut self) {
         self.static_applied = false;
         self.dirty.invalidate_all();
+        self.points.clear();
     }
 
     /// Keeps a static frame pending (e.g. a bus was still inside its pacing window).
@@ -60,7 +65,7 @@ impl LightingEngine {
     }
 
     pub fn status_for(config: &AppConfig) -> EngineStatus {
-        if !config.power_on {
+        if Self::effective_brightness(config) == 0 {
             return EngineStatus::Off;
         }
         let kind = config
@@ -72,7 +77,9 @@ impl LightingEngine {
         } else if kind.is_static() {
             EngineStatus::StaticZeroCpu
         } else {
-            EngineStatus::Dynamic { fps: 60 }
+            EngineStatus::Dynamic {
+                fps: config.ui.performance.rates().0,
+            }
         }
     }
 
@@ -80,15 +87,20 @@ impl LightingEngine {
         if !config.power_on {
             return 0;
         }
-        let profile_b = config
-            .active_profile()
-            .map(|p| p.brightness)
-            .unwrap_or(100);
+        let profile_b = config.active_profile().map(|p| p.brightness).unwrap_or(100);
         ((config.global_brightness as u16 * profile_b as u16) / 100) as u8
     }
 
+    pub fn pending_apply(&self) -> bool {
+        !self.static_applied
+    }
+
     pub fn should_tick(&self, config: &AppConfig) -> bool {
-        !self.static_applied || !matches!(Self::status_for(config), EngineStatus::Off | EngineStatus::StaticZeroCpu)
+        !self.static_applied
+            || !matches!(
+                Self::status_for(config),
+                EngineStatus::Off | EngineStatus::StaticZeroCpu
+            )
     }
 
     pub fn render_step(
@@ -97,7 +109,7 @@ impl LightingEngine {
         screen_frame: Option<(usize, usize, &[u8])>,
         audio_bands: &[f32],
     ) {
-        let params = if config.power_on {
+        let params = if Self::effective_brightness(config) > 0 {
             config
                 .active_profile()
                 .map(|p| p.effect.clone())
@@ -118,11 +130,8 @@ impl LightingEngine {
         };
         render_effect(&mut self.canvas, &params, &input, &mut self.effect_state);
 
-        if params.kind.is_static() || !config.power_on {
-            self.static_applied = true;
-        } else {
-            self.static_applied = false;
-        }
+        // Dynamic effects are scheduled separately from outstanding device writes.
+        self.static_applied = true;
     }
 
     pub fn sample_for_device(
@@ -136,10 +145,27 @@ impl LightingEngine {
         if !force && !self.pacer.should_send(&placement.device_id, now) {
             return None;
         }
-        let gain = Self::effective_brightness(config) as f32 / 100.0
+        let mut gain = Self::effective_brightness(config) as f32
             * placement.brightness.min(200) as f32
-            / 100.0;
-        let colors = self.canvas.sample_device(placement, local_points, gain);
+            / 10_000.0;
+        if self.brightness_limit < 100 {
+            gain = gain.min(self.brightness_limit as f32 / 100.0);
+        }
+        if self
+            .points
+            .get(&placement.device_id)
+            .is_none_or(|(p, _)| p != placement)
+        {
+            self.points.insert(
+                placement.device_id.clone(),
+                (placement.clone(), placement.sample_points(local_points)),
+            );
+        }
+        let colors: Vec<_> = self.points[&placement.device_id]
+            .1
+            .iter()
+            .map(|p| self.canvas.sample_bilinear(p.x, p.y).apply_gain(gain))
+            .collect();
         if !force && !self.dirty.is_dirty(&placement.device_id, &colors) {
             return None;
         }

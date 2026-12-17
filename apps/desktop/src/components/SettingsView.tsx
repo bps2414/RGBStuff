@@ -9,6 +9,11 @@ export function SettingsView() {
   const [updStatus, setUpdStatus] = useState<"idle" | "checking" | "latest" | "error" | "installing">("idle");
   if (!state) return null;
   const { config } = state;
+  const pt = config.locale === "pt-BR";
+  const ui = config.ui;
+  const active = state.eco_reason ? "eco" : ui.performance;
+  const rates = { eco: "30 / 15 / 10", balanced: "60 / 30 / 15", smooth: "60 / 60 / 30" };
+  const reason = state.eco_reason === "game" ? (pt ? "jogo em foco" : "game in focus") : "CPU";
   const batteryDevices = state.devices.filter((d) => d.capabilities.includes("battery"));
   const update = state.available_update;
 
@@ -42,6 +47,47 @@ export function SettingsView() {
         <h2 className="font-display text-lg font-semibold text-zinc-50">{t.settings.title}</h2>
         <p className="text-xs text-zinc-400">{t.settings.subtitle}</p>
       </div>
+
+      <Panel title={pt ? "Desempenho" : "Performance"}>
+        <div className="flex flex-col gap-3">
+          <SettingRow first title={pt ? "Modo preferido" : "Preferred mode"}
+            desc={(pt ? "Limites do motor / Ambilight / RAM em Hz " : "Engine / Ambilight / RAM caps in Hz ") + rates[active]}>
+            <Segmented value={ui.performance} options={[
+              { value: "eco", label: pt ? "Econômico" : "Eco" },
+              { value: "balanced", label: pt ? "Equilibrado" : "Balanced" },
+              { value: "smooth", label: pt ? "Fluido" : "Smooth" },
+            ]} onChange={(performance) => updateUiPrefs({ ...ui, performance })} />
+          </SettingRow>
+          {state.eco_reason && <p className="text-xs text-emerald-300">
+            {pt ? "Econômico automático" : "Auto Eco"} · {reason}
+          </p>}
+          <SettingRow title={pt ? "Economizar durante jogos" : "Use Eco while gaming"}
+            desc={pt ? "Valorant, Roblox, CS2 e outros jogos em foco. Após sair, aguarda 10 s." :
+              "Valorant, Roblox, CS2 and other focused games. Waits 10 s after leaving."}>
+            <Toggle checked={ui.auto_games} onChange={(auto_games) => updateUiPrefs({ ...ui, auto_games })} />
+          </SettingRow>
+          {ui.auto_games && <SettingRow title={pt ? "Manter o Ambilight ao jogar" : "Keep Ambilight while gaming"}
+            desc={pt ? "Se o perfil escolhido usa Ambilight, pausa a troca de perfil do jogo. Regras de desligamento continuam valendo." :
+              "While the selected profile uses Ambilight, skip game profile switches. Power-off rules still apply."}>
+            <Toggle checked={ui.keep_ambilight} onChange={(keep_ambilight) => updateUiPrefs({ ...ui, keep_ambilight })} />
+          </SettingRow>}
+          {ui.auto_games && <label className="flex flex-col gap-1 text-xs text-zinc-400">
+            {pt ? "Outros executáveis de jogos, separados por vírgula" : "Additional game executables, separated by commas"}
+            <input className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-zinc-200"
+              placeholder="game.exe, simulator.exe" defaultValue={ui.extra_games.join(", ")}
+              onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+              onBlur={(event) => {
+                const extra_games = [...new Set(event.target.value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))];
+                if (extra_games.join() !== ui.extra_games.join()) void updateUiPrefs({ ...ui, extra_games });
+              }} />
+          </label>}
+          <SettingRow title={pt ? "Economizar com CPU alta" : "Use Eco under CPU load"}
+            desc={pt ? "Entra a partir de 80% por 3 s. Retorna abaixo de 60% por 15 s." :
+              "Activates at 80% for 3 s. Restores below 60% for 15 s."}>
+            <Toggle checked={ui.auto_cpu} onChange={(auto_cpu) => updateUiPrefs({ ...ui, auto_cpu })} />
+          </SettingRow>
+        </div>
+      </Panel>
 
       <Panel title={t.settings.startup}>
         <div className="flex flex-col gap-3">

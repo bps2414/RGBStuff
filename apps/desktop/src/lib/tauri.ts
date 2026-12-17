@@ -89,6 +89,11 @@ export interface RunningAppInfo {
 export type CloseAction = "tray" | "quit";
 
 export interface UiPrefs {
+  performance: "eco" | "balanced" | "smooth";
+  auto_cpu: boolean;
+  auto_games: boolean;
+  keep_ambilight: boolean;
+  extra_games: string[];
   close_action: CloseAction;
   tray_hint_shown: boolean;
   /** Devices whose battery shows in the tray right-click menu. */
@@ -109,6 +114,8 @@ export interface AppConfig {
   active_profile_id: string;
   aura_argb_led_counts: [number, number];
   profiles: LightingProfile[];
+  favorites: string[];
+  presets: LightingProfile[];
   placements: DevicePlacement[];
   automation: AutomationConfig;
   imported_hub_presets: ImportedHubItem[];
@@ -148,12 +155,14 @@ export interface DeviceSnapshot {
 }
 
 export interface BootstrapState {
+  eco_reason: "cpu" | "game" | null;
+  save_error: string | null;
+  editing: boolean;
   config: AppConfig;
   engine_status: EngineStatus;
   devices: DeviceSnapshot[];
   canvas_width: number;
   canvas_height: number;
-  canvas_pixels: number[];
   active_rule_app: string | null;
   night_mode_active: boolean;
   output_brightness: number;
@@ -176,7 +185,9 @@ export const isTauriRuntime = (): boolean => Boolean(window.__TAURI_INTERNALS__)
 
 const DEV_PREVIEW_STATE: BootstrapState = {
   config: {
-    schema_version: 2,
+    schema_version: 3,
+    favorites: [],
+    presets: [],
     locale: "pt-BR",
     power_on: true,
     global_brightness: 100,
@@ -248,19 +259,6 @@ const DEV_PREVIEW_STATE: BootstrapState = {
           scale: 100,
         },
       },
-      {
-        id: "off",
-        name: "Off",
-        brightness: 0,
-        effect: {
-          kind: "off",
-          primary_color: { r: 0, g: 0, b: 0 },
-          secondary_color: { r: 0, g: 0, b: 0 },
-          speed: 1,
-          angle_deg: 0,
-          scale: 100,
-        },
-      },
     ],
     placements: [
       { device_id: "asus-aura-0b05-19af", x: 0.08, y: 0.14, width: 0.28, height: 0.36, rotation_deg: 0, led_count: 32, brightness: 100 },
@@ -283,9 +281,12 @@ const DEV_PREVIEW_STATE: BootstrapState = {
       ],
     },
     imported_hub_presets: [],
-    ui: { close_action: "tray", tray_hint_shown: false, tray_battery_devices: [], auto_update_check: true },
+    ui: { performance: "balanced", auto_cpu: true, auto_games: true, keep_ambilight: true, extra_games: [], close_action: "tray", tray_hint_shown: false, tray_battery_devices: [], auto_update_check: true },
   },
   engine_status: { mode: "static_zero_cpu" },
+  eco_reason: null,
+  save_error: null,
+  editing: false,
   active_rule_app: null,
   night_mode_active: false,
   output_brightness: 100,
@@ -361,7 +362,6 @@ const DEV_PREVIEW_STATE: BootstrapState = {
   ],
   canvas_width: 128,
   canvas_height: 72,
-  canvas_pixels: new Array(128 * 72 * 3).fill(24),
 };
 
 let devState = structuredClone(DEV_PREVIEW_STATE);
@@ -398,6 +398,7 @@ export async function apiSelectProfile(profileId: string): Promise<BootstrapStat
 }
 
 export async function apiUpdateEffect(
+  profileId: string,
   effect: EffectParams,
   profileBrightness?: number,
 ): Promise<BootstrapState> {
@@ -414,18 +415,34 @@ export async function apiUpdateEffect(
     return structuredClone(devState);
   }
   return invoke<BootstrapState>("update_effect", {
+    profileId,
     effect,
     profileBrightness: profileBrightness ?? null,
   });
 }
 
-export async function apiUpdateKeyboardFx(fx: KeyboardHwEffect | null): Promise<BootstrapState> {
+export async function apiUpdateKeyboardFx(profileId: string, fx: KeyboardHwEffect | null): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     const p = devState.config.profiles.find((x) => x.id === devState.config.active_profile_id);
     if (p) p.keyboard_fx = fx;
     return structuredClone(devState);
   }
-  return invoke<BootstrapState>("update_keyboard_fx", { fx });
+  return invoke<BootstrapState>("update_keyboard_fx", { profileId, fx });
+}
+
+export type ProfileAction = "new" | "copy" | "rename" | "delete" | "undo" | "save" | "preset" | "favorite" | "apply" | "remove_preset";
+
+export async function apiProfileAction(action: ProfileAction, profileId: string, value: string) {
+  if (!isTauriRuntime()) return structuredClone(devState);
+  return invoke<BootstrapState>("profile_action", { action, profileId, value });
+}
+
+export function previewMode(full: boolean, visible: boolean) {
+  if (isTauriRuntime()) void invoke("preview_mode", { full, visible });
+}
+
+export function profileLabel(p: LightingProfile, names: Record<string, string>) {
+  return p.id === p.name.toLowerCase() ? names[p.id] ?? p.name : p.name;
 }
 
 export async function apiUpdatePlacement(placement: DevicePlacement): Promise<BootstrapState> {

@@ -1,6 +1,6 @@
 import { Moon, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
-import { apiListRunningApps, type RunningAppInfo } from "../lib/tauri";
+import { apiListRunningApps, profileLabel, type RunningAppInfo } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 import { Panel, SettingRow, Slider, Toggle } from "./ui";
 
@@ -10,7 +10,7 @@ const field =
 export function AutomationsView() {
   const { state, t, updateAutomation } = useAppStore();
   const [exeInput, setExeInput] = useState("");
-  const [ruleProfileId, setRuleProfileId] = useState("gaming");
+  const [ruleProfileId, setRuleProfileId] = useState(state?.config.active_profile_id ?? "work");
   const [runningApps, setRunningApps] = useState<RunningAppInfo[]>([]);
 
   const loadRunningApps = async () => {
@@ -152,9 +152,10 @@ export function AutomationsView() {
               className={`min-w-44 flex-1 ${field} placeholder:text-zinc-500`}
             />
             <select value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)} className={field}>
+              <option value="off">{t.presets.off}</option>
               {config.profiles.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {t.presets[p.id] ?? p.name}
+                  {profileLabel(p, t.presets)}
                 </option>
               ))}
             </select>
@@ -189,9 +190,10 @@ export function AutomationsView() {
                     }
                     className="rounded-md border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-zinc-200"
                   >
+                    <option value="off">{t.presets.off}</option>
                     {config.profiles.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {t.presets[p.id] ?? p.name}
+                        {profileLabel(p, t.presets)}
                       </option>
                     ))}
                   </select>

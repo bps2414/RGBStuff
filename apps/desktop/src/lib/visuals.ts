@@ -69,7 +69,7 @@ export type EffectGroup = "classic" | "motion" | "nature" | "reactive";
 
 /** Effects grid, grouped the way the Effects tab shows them. */
 export const EFFECT_GROUPS: Array<{ id: EffectGroup; kinds: EffectKind[] }> = [
-  { id: "classic", kinds: ["solid", "gradient", "breathing", "color_cycle", "rainbow_wave", "dual_pulse", "off"] },
+  { id: "classic", kinds: ["solid", "gradient", "breathing", "color_cycle", "rainbow_wave", "dual_pulse"] },
   { id: "motion", kinds: ["comet", "neon", "cross", "windmill", "gathering", "fountain", "ripple", "plasma"] },
   { id: "nature", kinds: ["aurora", "starlight", "snowfall", "rain", "fire", "bloom", "mountains"] },
   { id: "reactive", kinds: ["ambilight", "audio_spectrum", "cpu_load"] },
@@ -196,6 +196,8 @@ const scene = (
 
 /** One-click looks: a full effect (kind + colors + motion) applied to the active profile. */
 export const SCENES: Scene[] = [
+  scene("screen", "Ambilight", "Ambilight", "ambilight", "#38BDF8", "#10B981", 65, 0, 100),
+  scene("music", "Áudio", "Audio", "audio_spectrum", "#22C55E", "#4F46E5"),
   scene("ocean", "Oceano", "Ocean", "aurora", "#00E5FF", "#0047FF", 35, 0, 120),
   scene("synthwave", "Synthwave", "Synthwave", "plasma", "#FF2BD6", "#2B6BFF", 40, 0, 110),
   scene("lava", "Lava", "Lava", "plasma", "#FF3D00", "#FFB300", 30, 0, 90),
@@ -223,5 +225,11 @@ export const SCENES: Scene[] = [
 const same = (x: RgbColor, y: RgbColor) => x.r === y.r && x.g === y.g && x.b === y.b;
 
 export function sceneMatches(s: Scene, e: EffectParams): boolean {
-  return s.effect.kind === e.kind && same(s.effect.primary_color, e.primary_color) && same(s.effect.secondary_color, e.secondary_color);
+  const m = EFFECT_META[e.kind];
+  return s.effect.kind === e.kind &&
+    (!m.primary || same(s.effect.primary_color, e.primary_color)) &&
+    (!m.secondary || same(s.effect.secondary_color, e.secondary_color)) &&
+    (!m.speed || s.effect.speed === e.speed) &&
+    (!m.angle || s.effect.angle_deg === e.angle_deg) &&
+    (!m.scale || s.effect.scale === e.scale);
 }

@@ -2,6 +2,8 @@ import { create } from "zustand";
 import { getDictionary, type Locale, type TranslationDictionary } from "../i18n";
 import {
   apiGetBootstrapState,
+  apiProfileAction,
+  type ProfileAction,
   apiImportHubPresets,
   apiRefreshDevices,
   apiSelectProfile,
@@ -33,6 +35,10 @@ const pixelListeners = new Set<(pixels: Uint8Array) => void>();
 let lastAccentAt = 0;
 
 function publishPixels(pixels: Uint8Array) {
+  if (pixels.length === 3) {
+    setLiveAccent(dominantColor(pixels));
+    return;
+  }
   latestPixels = pixels;
   for (const fn of pixelListeners) fn(pixels);
   // The UI accent follows what the LEDs show, a few times per second.
@@ -88,7 +94,8 @@ export function subscribeCanvasPixels(fn: (pixels: Uint8Array) => void): () => v
 function latestWins<A>(send: (arg: A) => Promise<BootstrapState>, apply: (s: BootstrapState) => void) {
   let inFlight = false;
   let pending: { arg: A } | null = null;
-  return async (arg: A) => {
+  let active = Promise.resolve();
+  const run = async (arg: A) => {
     if (inFlight) {
       pending = { arg };
       return;
@@ -107,6 +114,12 @@ function latestWins<A>(send: (arg: A) => Promise<BootstrapState>, apply: (s: Boo
       pending = null;
     }
   };
+  return Object.assign((arg: A) => {
+    const busy = inFlight;
+    const step = run(arg);
+    if (!busy) active = step;
+    return active;
+  }, { flush: () => active });
 }
 
 interface AppStore {
@@ -118,6 +131,7 @@ interface AppStore {
   bootstrap: (subscribePreview: boolean) => Promise<void>;
   setPower: (on: boolean) => Promise<void>;
   setBrightness: (value: number) => Promise<void>;
+  profileAction: (action: ProfileAction, value?: string) => Promise<void>;
   selectProfile: (id: string) => Promise<void>;
   updateEffect: (effect: EffectParams, profileBrightness?: number) => Promise<void>;
   updateKeyboardFx: (fx: KeyboardHwEffect | null) => Promise<void>;
@@ -134,12 +148,23 @@ export const useAppStore = create<AppStore>((set, get) => {
   const applyState = (next: BootstrapState) => set({ state: next });
 
   const sendBrightness = latestWins(apiSetBrightness, applyState);
+  // Serialize edits and Save/Undo so a slow slider request cannot land after Save.
+  let edits = Promise.resolve();
+  const queue = (fn: () => Promise<BootstrapState>) => {
+    const result = edits.then(fn);
+    edits = result.then(() => {}, () => {});
+    return result;
+  };
   const sendEffect = latestWins(
-    (a: { effect: EffectParams; profileBrightness?: number }) => apiUpdateEffect(a.effect, a.profileBrightness),
+    (a: { id: string; effect: EffectParams; profileBrightness?: number }) =>
+      queue(() => apiUpdateEffect(a.id, a.effect, a.profileBrightness)),
     applyState,
   );
   const sendPlacement = latestWins(apiUpdatePlacement, applyState);
-  const sendKeyboardFx = latestWins(apiUpdateKeyboardFx, applyState);
+  const sendKeyboardFx = latestWins(
+    (a: { id: string; fx: KeyboardHwEffect | null }) => queue(() => apiUpdateKeyboardFx(a.id, a.fx)),
+    applyState,
+  );
   // Night-brightness slider fires per pixel; only the newest value matters.
   const sendAutomation = latestWins(apiUpdateAutomation, applyState);
 
@@ -157,7 +182,6 @@ export const useAppStore = create<AppStore>((set, get) => {
         loading: false,
         t: getDictionary(data.config.locale),
       });
-      if (data.canvas_pixels.length) publishPixels(Uint8Array.from(data.canvas_pixels));
       // Tray menu, automations or the other window changed something.
       await onStateChanged((next) => set({ state: next, t: getDictionary(next.config.locale) }));
       if (subscribePreview) {
@@ -192,7 +216,15 @@ export const useAppStore = create<AppStore>((set, get) => {
       await sendBrightness(value);
     },
 
+    profileAction: async (action, value = "") => {
+      const id = get().state?.config.active_profile_id;
+      if (!id) return;
+      await Promise.all([sendEffect.flush(), sendKeyboardFx.flush()]);
+      applyState(await queue(() => apiProfileAction(action, id, value)));
+    },
+
     selectProfile: async (id: string) => {
+      await Promise.all([sendEffect.flush(), sendKeyboardFx.flush()]);
       const prev = get().state;
       if (prev) {
         set({
@@ -209,11 +241,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     updateEffect: async (effect: EffectParams, profileBrightness?: number) => {
       const prev = get().state;
       if (prev) {
-        // Mirrors the backend: editing while "Off" is active moves to a real profile.
-        let activeId = prev.config.active_profile_id;
-        if (activeId === "off" && effect.kind !== "off") {
-          activeId = prev.config.profiles.find((p) => p.id !== "off")?.id ?? activeId;
-        }
+        const activeId = prev.config.active_profile_id;
         set({
           state: {
             ...prev,
@@ -230,7 +258,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           },
         });
       }
-      await sendEffect({ effect, profileBrightness });
+      if (prev) await sendEffect({ id: prev.config.active_profile_id, effect, profileBrightness: profileBrightness ?? prev.config.profiles.find((p) => p.id === prev.config.active_profile_id)?.brightness });
     },
 
     updateKeyboardFx: async (fx: KeyboardHwEffect | null) => {
@@ -248,7 +276,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           },
         });
       }
-      await sendKeyboardFx(fx);
+      if (prev) await sendKeyboardFx({ id: prev.config.active_profile_id, fx });
     },
 
     updatePlacement: async (placement: DevicePlacement) => {

@@ -1,3 +1,4 @@
+import { profileLabel } from "../lib/tauri";
 import { ArrowUpRight, BatteryCharging, Moon, Power, Sun } from "lucide-react";
 import { useEffect } from "react";
 import { iconForKind } from "../components/DevicesView";
@@ -26,10 +27,11 @@ export function TrayPopover() {
       ? t.engine.off
       : engine_status.mode === "static_zero_cpu"
         ? t.engine.staticZeroCpu
-        : t.engine.dynamicFps;
+        : state.eco_reason ? "Eco · " + (state.eco_reason === "cpu" ? "CPU" : (config.locale === "pt-BR" ? "Jogo" : "Game"))
+          : t.engine.dynamicFps.replace("{fps}", String(engine_status.fps));
 
   return (
-    <div className="studio-shell flex h-full w-full flex-col gap-3.5 overflow-hidden rounded-xl border border-white/10 p-4 text-zinc-100">
+    <div className="studio-shell flex h-full w-full flex-col gap-3.5 overflow-y-auto rounded-xl border border-white/10 p-4 text-zinc-100">
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="min-w-0">
@@ -41,7 +43,7 @@ export function TrayPopover() {
             </span>
           </div>
           <p className="mt-0.5 truncate text-[11px] text-zinc-400">
-            {profile ? (t.presets[profile.id] ?? profile.name) : ""}
+            {profile ? (profileLabel(profile, t.presets)) : ""}
             {profile && profile.id !== "off" ? ` · ${t.effects.items[profile.effect.kind].name}` : ""}
             {active_rule_app ? ` · ${active_rule_app}` : ""}
           </p>
@@ -58,6 +60,13 @@ export function TrayPopover() {
         </button>
       </div>
 
+      {state.editing && <div className="flex items-center justify-between gap-2 text-xs">
+        <span>{config.locale === "pt-BR" ? "Prévia" : "Preview"}</span>
+        {(["undo", "save"] as const).map((action) => <button key={action} type="button"
+          className="studio-btn rounded-md bg-white/10 px-3 py-1" onClick={() => useAppStore.getState().profileAction(action)}>
+          {action === "undo" ? (config.locale === "pt-BR" ? "Desfazer" : "Undo") : (config.locale === "pt-BR" ? "Salvar" : "Save")}
+        </button>)}
+      </div>}
       {/* Brightness */}
       <div className="studio-panel rounded-xl p-3">
         <Slider
@@ -80,7 +89,7 @@ export function TrayPopover() {
         <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500">{t.app.profiles}</div>
         <div className="flex flex-wrap gap-1.5">
           {config.profiles.map((p) => {
-            const active = config.active_profile_id === p.id && (on || p.id === "off");
+            const active = config.active_profile_id === p.id;
             return (
               <button
                 key={p.id}
@@ -91,7 +100,7 @@ export function TrayPopover() {
                 }`}
               >
                 <span className="h-2.5 w-2.5 rounded-sm border border-white/20" style={{ background: effectBackground(p.effect) }} />
-                {t.presets[p.id] ?? p.name}
+                {profileLabel(p, t.presets)}
               </button>
             );
           })}

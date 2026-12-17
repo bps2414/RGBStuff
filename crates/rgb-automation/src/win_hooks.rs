@@ -110,6 +110,7 @@ pub fn is_ignored_transient_exe(exe: &str) -> bool {
     matches!(
         exe.to_ascii_lowercase().as_str(),
         "rgbstuff-desktop.exe"
+            | "rgbstuff.exe"
             | "shellexperiencehost.exe"
             | "searchhost.exe"
             | "startmenuexperiencehost.exe"

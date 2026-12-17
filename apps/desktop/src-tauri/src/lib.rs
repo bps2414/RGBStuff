@@ -1,3 +1,6 @@
+mod performance;
+
+use performance::AutoEco;
 use rgb_automation::{
     AutomationEvent, AutomationWatcher, RunningAppInfo, list_running_windowed_apps,
 };
@@ -7,6 +10,7 @@ use rgb_core::{
     EffectParams, HardwareEffect, HubImportReport, KeyboardHwEffect, Locale, UiPrefs,
     import_local_hub_presets,
 };
+use rgb_core::{LightingProfile, config::Performance};
 use rgb_drivers::DeviceManager;
 use rgb_engine::{EngineStatus, LightingEngine};
 use serde::Serialize;
@@ -33,7 +37,7 @@ const STUDIO_LABEL: &str = "studio";
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// The UI preview only needs ~30 fps; hardware keeps its own per-bus pacing.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
-const DYNAMIC_TICK: Duration = Duration::from_millis(16);
+
 /// Pushed to every open window whenever state changes outside that window
 /// (tray menu, automations, the other window), so the UI never goes stale.
 const STATE_EVENT: &str = "rgb://state";
@@ -45,10 +49,12 @@ const KEYBOARD_ID: &str = "aula-f75-he";
 pub struct BootstrapState {
     pub config: AppConfig,
     pub engine_status: EngineStatus,
+    pub eco_reason: Option<&'static str>,
+    pub save_error: Option<String>,
+    pub editing: bool,
     pub devices: Vec<DeviceSnapshot>,
     pub canvas_width: usize,
     pub canvas_height: usize,
-    pub canvas_pixels: Vec<u8>,
     pub active_rule_app: Option<String>,
     /// Night mode is enabled *and* the clock is inside its window right now.
     pub night_mode_active: bool,
@@ -97,9 +103,16 @@ struct CoreRuntime {
     preview_channel: Option<Channel<InvokeResponseBody>>,
     last_preview: Instant,
     config_dirty_since: Option<Instant>,
-    pre_lock_power: Option<bool>,
-    pre_idle_power: Option<bool>,
-    pre_rule_profile_id: Option<String>,
+    effective: AppConfig,
+    locked: bool,
+    idle: bool,
+    foreground: String,
+    auto: AutoEco,
+    save_error: Option<String>,
+    read_only: bool,
+    originals: HashMap<String, LightingProfile>,
+    preview_full: bool,
+    preview_visible: bool,
     active_rule_app: Option<String>,
     night_mode_active: bool,
     battery_alert_levels: HashMap<String, BatteryAlertLevel>,
@@ -107,23 +120,25 @@ struct CoreRuntime {
 }
 
 impl CoreRuntime {
-    /// `with_pixels` is only needed for the initial bootstrap; afterwards the
-    /// preview arrives through the raw-bytes channel.
-    fn snapshot(&self, with_pixels: bool) -> BootstrapState {
+    fn snapshot(&self) -> BootstrapState {
         BootstrapState {
-            config: self.config.clone(),
-            engine_status: LightingEngine::status_for(&self.config),
+            config: AppConfig {
+                active_profile_id: self.effective.active_profile_id.clone(),
+                power_on: self.effective.power_on,
+                ..self.config.clone()
+            },
+            engine_status: LightingEngine::status_for(&self.effective),
+            eco_reason: self.auto.reason(&self.config.ui),
+            save_error: self.save_error.clone(),
+            editing: self
+                .originals
+                .contains_key(&self.effective.active_profile_id),
             devices: self.devices.snapshots(),
             canvas_width: self.engine.canvas.width,
             canvas_height: self.engine.canvas.height,
-            canvas_pixels: if with_pixels {
-                self.engine.canvas.pixels.clone()
-            } else {
-                Vec::new()
-            },
             active_rule_app: self.active_rule_app.clone(),
             night_mode_active: self.night_dimming(),
-            output_brightness: LightingEngine::effective_brightness(&self.effective_config()),
+            output_brightness: LightingEngine::effective_brightness(&self.effective),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             available_update: self.available_update.clone(),
         }
@@ -134,30 +149,135 @@ impl CoreRuntime {
     }
 
     fn save_config(&mut self) {
-        let _ = self.config.save_atomic(&self.config_path);
-        self.config_dirty_since = None;
+        if self.read_only {
+            self.config_dirty_since = None;
+            return;
+        }
+        let mut saved = self.config.clone();
+        for p in &mut saved.profiles {
+            if let Some(original) = self.originals.get(&p.id) {
+                *p = original.clone();
+            }
+        }
+        match saved.save_atomic(&self.config_path) {
+            Ok(()) => {
+                self.save_error = None;
+                self.config_dirty_since = None;
+            }
+            Err(err) => {
+                self.save_error = Some(err.to_string());
+                self.config_dirty_since = Some(Instant::now());
+            }
+        }
+    }
+
+    fn save_delay(&self) -> Duration {
+        if self.save_error.is_some() {
+            Duration::from_secs(5)
+        } else {
+            SAVE_DEBOUNCE
+        }
     }
 
     fn mark_config_dirty(&mut self) {
         self.config_dirty_since = Some(Instant::now());
     }
 
-    fn effective_config(&self) -> AppConfig {
+    // Rebuild only on state transitions. Never persist lock, idle, game or rule overrides.
+    fn recompute(&mut self) {
         let mut eff = self.config.clone();
-        if self.night_dimming() {
-            eff.global_brightness = eff.global_brightness.min(eff.automation.night_brightness);
+        if let Some(exe) = &self.active_rule_app
+            && let Some(rule) = eff
+                .automation
+                .app_rules
+                .iter()
+                .find(|r| r.enabled && normalize_exe_match(&r.executable, exe))
+        {
+            if rule.profile_id == "off" {
+                eff.power_on = false;
+            } else if eff.profiles.iter().any(|p| p.id == rule.profile_id) {
+                eff.active_profile_id.clone_from(&rule.profile_id);
+            }
         }
-        eff
+        if (self.locked && eff.automation.auto_off_on_lock)
+            || (self.idle && eff.automation.idle_timeout_mins > 0)
+        {
+            eff.power_on = false;
+        }
+        self.engine.brightness_limit = if self.night_dimming() {
+            eff.automation.night_brightness
+        } else {
+            100
+        };
+        eff.global_brightness = eff.global_brightness.min(self.engine.brightness_limit);
+        if self.auto.reason(&eff.ui).is_some() {
+            eff.ui.performance = Performance::Eco;
+        }
+        let (_, capture, ram) = eff.ui.performance.rates();
+        self.screen_sampler.set_fps(capture);
+        self.engine
+            .pacer
+            .configure_hz("asgard-ddr4-smbus", ram.into());
+        self.effective = eff;
+    }
+
+    fn resolve_rule(&mut self) {
+        let keep = self.auto.keep_ambilight(&self.config.ui)
+            && self
+                .config
+                .active_profile()
+                .is_some_and(|p| p.effect.kind == EffectKind::Ambilight);
+        self.active_rule_app = self
+            .config
+            .automation
+            .app_rules
+            .iter()
+            .find(|r| r.enabled && normalize_exe_match(&r.executable, &self.foreground))
+            .filter(|rule| !keep || rule.profile_id == "off")
+            .map(|_| self.foreground.clone());
+    }
+
+    fn begin_edit(&mut self, id: &str) -> Option<&mut LightingProfile> {
+        if self.effective.active_profile_id != id {
+            return None;
+        }
+        let p = self.config.profiles.iter_mut().find(|p| p.id == id)?;
+        if !self.originals.contains_key(id) {
+            self.originals.insert(id.to_owned(), p.clone());
+        }
+        Some(p)
+    }
+
+    fn has_canvas_consumer(&self) -> bool {
+        if self.preview_visible && self.preview_channel.is_some() {
+            return true;
+        }
+        let firmware = self
+            .effective
+            .active_profile()
+            .is_some_and(|p| p.keyboard_fx.is_some());
+        self.effective.placements.iter().any(|p| {
+            p.brightness > 0
+                && !(firmware && p.device_id == KEYBOARD_ID)
+                && self.devices.available(&p.device_id)
+        })
+    }
+
+    fn should_tick(&self) -> bool {
+        self.engine.pending_apply()
+            || (self.engine.should_tick(&self.effective) && self.has_canvas_consumer())
     }
 
     fn sync_capture_providers(&mut self) {
         let active_effect = self
-            .config
+            .effective
             .active_profile()
             .map(|p| p.effect.kind)
             .unwrap_or(EffectKind::Solid);
-        let want_ambilight = self.config.power_on && active_effect.needs_screen_capture();
-        let want_audio = self.config.power_on && active_effect.needs_audio_capture();
+        let visible =
+            LightingEngine::effective_brightness(&self.effective) > 0 && self.has_canvas_consumer();
+        let want_ambilight = visible && active_effect.needs_screen_capture();
+        let want_audio = visible && active_effect.needs_audio_capture();
 
         if want_ambilight {
             if !self.screen_sampler.is_running() {
@@ -178,7 +298,7 @@ impl CoreRuntime {
 
     fn apply_tick(&mut self, force_hardware: bool) {
         self.sync_capture_providers();
-        let eff_cfg = self.effective_config();
+        let eff_cfg = &self.effective;
 
         let screen_buf = if self.screen_sampler.is_running() {
             self.screen_sampler.latest_frame()
@@ -199,12 +319,16 @@ impl CoreRuntime {
             && eff_cfg
                 .active_profile()
                 .is_some_and(|p| p.effect.kind.needs_cpu_load());
-        self.engine.cpu_load = if wants_cpu { self.cpu_sampler.load() } else { 0.0 };
+        self.engine.cpu_load = if wants_cpu {
+            self.cpu_sampler.load()
+        } else {
+            0.0
+        };
 
-        self.engine.render_step(&eff_cfg, screen_arg, &audio_bands);
+        self.engine.render_step(eff_cfg, screen_arg, &audio_bands);
 
         // Keyboard on a firmware animation: hand it over once, skip canvas frames.
-        let keyboard_fx = keyboard_hw_target(&eff_cfg);
+        let keyboard_fx = keyboard_hw_target(eff_cfg, self.engine.brightness_limit);
         if keyboard_fx.is_none() && self.keyboard_hw_sent.take().is_some() {
             // Back to the canvas: the next frame must reach the keyboard even if
             // it matches the last one sent before the animation took over.
@@ -233,32 +357,64 @@ impl CoreRuntime {
             let local_pts = self.devices.local_points_for(&placement.device_id);
             if let Some(colors) =
                 self.engine
-                    .sample_for_device(&eff_cfg, placement, local_pts, now, force_hardware)
+                    .sample_for_device(eff_cfg, placement, local_pts, now, force_hardware)
             {
-                self.devices.apply_device_frame(&placement.device_id, &colors);
+                self.devices
+                    .apply_device_frame(&placement.device_id, &colors);
             }
         }
         if deferred {
             self.engine.defer_static_apply();
         }
 
-        if self.preview_channel.is_some()
-            && (force_hardware || self.last_preview.elapsed() >= PREVIEW_INTERVAL)
+        let interval = if self.preview_full {
+            PREVIEW_INTERVAL
+        } else {
+            Duration::from_millis(220)
+        };
+        if self.preview_visible
+            && self.preview_channel.is_some()
+            && (force_hardware
+                || self.last_preview.elapsed() >= interval
+                || !self.engine.should_tick(eff_cfg))
         {
-            self.last_preview = Instant::now();
-            let frame = InvokeResponseBody::Raw(self.engine.canvas.pixels.clone());
-            if let Some(ch) = &self.preview_channel
-                && ch.send(frame).is_err()
-            {
-                self.preview_channel = None;
+            self.publish_preview();
+        }
+    }
+
+    fn publish_preview(&mut self) {
+        if !self.preview_visible {
+            return;
+        }
+        let Some(ch) = &self.preview_channel else {
+            return;
+        };
+        self.last_preview = Instant::now();
+        let pixels = &self.engine.canvas.pixels;
+        let frame = if self.preview_full {
+            pixels.clone()
+        } else {
+            // Only the accent color is needed outside the Canvas tab.
+            let mut rgb = [0u32; 3];
+            let mut weight = 0;
+            for px in pixels.chunks_exact(3).step_by(31) {
+                let w = 1 + u32::from(px.iter().max().unwrap() - px.iter().min().unwrap());
+                for i in 0..3 {
+                    rgb[i] += u32::from(px[i]) * w;
+                }
+                weight += w;
             }
+            rgb.map(|v| (v / weight.max(1)) as u8).to_vec()
+        };
+        if ch.send(InvokeResponseBody::Raw(frame)).is_err() {
+            self.preview_channel = None;
         }
     }
 }
 
 /// The firmware animation the keyboard should run right now, with its final
 /// brightness, or `None` when it follows the canvas (or the lights are off).
-fn keyboard_hw_target(cfg: &AppConfig) -> Option<HardwareEffect> {
+fn keyboard_hw_target(cfg: &AppConfig, limit: u8) -> Option<HardwareEffect> {
     let profile = cfg.active_profile()?;
     let fx = profile.keyboard_fx?;
     if !cfg.power_on || profile.effect.kind == EffectKind::Off {
@@ -276,7 +432,7 @@ fn keyboard_hw_target(cfg: &AppConfig) -> Option<HardwareEffect> {
         colorful: fx.colorful,
         speed: fx.speed,
         reverse: fx.reverse,
-        brightness_pct: pct.min(100) as u8,
+        brightness_pct: pct.min(limit.into()) as u8,
     })
 }
 
@@ -302,9 +458,10 @@ impl SharedState {
         let snap = {
             let mut rt = self.runtime.lock().map_err(|_| "runtime lock poisoned")?;
             f(&mut rt);
+            rt.recompute();
             rt.engine.mark_needs_apply();
             rt.mark_config_dirty();
-            rt.snapshot(false)
+            rt.snapshot()
         };
         let _ = self.wake.send(());
         broadcast_state(app, &snap, caller);
@@ -324,8 +481,12 @@ impl SharedState {
         let snap = {
             let mut rt = self.runtime.lock().map_err(|_| "runtime lock poisoned")?;
             f(&mut rt);
+            rt.recompute();
             rt.save_config();
-            rt.snapshot(false)
+            if rt.config_dirty_since.is_some() {
+                let _ = self.wake.send(());
+            }
+            rt.snapshot()
         };
         broadcast_state(app, &snap, caller);
         Ok(snap)
@@ -348,7 +509,7 @@ fn broadcast_state(app: &AppHandle, snap: &BootstrapState, except: Option<&str>)
 fn broadcast_from_runtime(app: &AppHandle) {
     let state = app.state::<SharedState>();
     let snap = match state.runtime.lock() {
-        Ok(rt) => rt.snapshot(false),
+        Ok(rt) => rt.snapshot(),
         Err(_) => return,
     };
     broadcast_state(app, &snap, None);
@@ -388,10 +549,19 @@ fn handle_studio_close(app: &AppHandle) {
             }
             if show_hint {
                 let body = match locale {
-                    Locale::PtBr => "O RGBStuff continua rodando na bandeja. Clique no ícone para abrir; dá pra mudar isso em Configurações.",
-                    Locale::EnUs => "RGBStuff keeps running in the tray. Click the icon to open it; you can change this in Settings.",
+                    Locale::PtBr => {
+                        "O RGBStuff continua rodando na bandeja. Clique no ícone para abrir; dá pra mudar isso em Configurações."
+                    }
+                    Locale::EnUs => {
+                        "RGBStuff keeps running in the tray. Click the icon to open it; you can change this in Settings."
+                    }
                 };
-                let _ = app.notification().builder().title("RGBStuff").body(body).show();
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("RGBStuff")
+                    .body(body)
+                    .show();
             }
         }
     }
@@ -474,6 +644,11 @@ fn open_or_focus_studio(app: &AppHandle) -> Result<(), String> {
 
     let handle = app.clone();
     win.on_window_event(move |event| {
+        if let WindowEvent::Destroyed = event
+            && let Ok(mut rt) = handle.state::<SharedState>().runtime.lock()
+        {
+            rt.preview_channel = None;
+        }
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             handle_studio_close(&handle);
@@ -487,7 +662,7 @@ fn open_or_focus_studio(app: &AppHandle) -> Result<(), String> {
 fn get_bootstrap_state(state: State<'_, SharedState>) -> Result<BootstrapState, String> {
     let mut rt = state.runtime.lock().map_err(|_| "runtime lock poisoned")?;
     rt.devices.poll_telemetry();
-    Ok(rt.snapshot(true))
+    Ok(rt.snapshot())
 }
 
 #[tauri::command(async)]
@@ -498,8 +673,6 @@ fn set_power(
 ) -> Result<BootstrapState, String> {
     state.mutate_and_wake(window.app_handle(), Some(window.label()), |rt| {
         rt.config.power_on = on;
-        rt.pre_lock_power = None;
-        rt.pre_idle_power = None;
     })
 }
 
@@ -528,49 +701,43 @@ fn select_profile(
 fn apply_profile_selection(rt: &mut CoreRuntime, profile_id: &str) {
     if rt.config.profiles.iter().any(|p| p.id == profile_id) {
         rt.config.active_profile_id = profile_id.to_string();
-        rt.config.power_on = profile_id != "off";
-        rt.pre_rule_profile_id = None;
+        rt.config.power_on = true;
         rt.active_rule_app = None;
-        rt.pre_lock_power = None;
-        rt.pre_idle_power = None;
     }
 }
 
 #[tauri::command(async)]
 fn update_effect(
+    profile_id: String,
     effect: EffectParams,
     profile_brightness: Option<u8>,
     window: WebviewWindow,
     state: State<'_, SharedState>,
 ) -> Result<BootstrapState, String> {
     state.mutate_and_wake(window.app_handle(), Some(window.label()), |rt| {
-        // Never paint over the built-in "Off" profile: picking an effect while
-        // it is active switches to the first real profile instead.
-        if rt.config.active_profile_id == "off"
-            && effect.kind != EffectKind::Off
-            && let Some(first) = rt.config.profiles.iter().find(|p| p.id != "off")
-        {
-            rt.config.active_profile_id = first.id.clone();
+        if effect.kind == EffectKind::Off {
+            return;
         }
-        if let Some(profile) = rt.config.active_profile_mut() {
+        if let Some(profile) = rt.begin_edit(&profile_id) {
             profile.effect = effect;
             if let Some(b) = profile_brightness {
                 profile.brightness = b.min(100);
             }
+            rt.config.power_on = true;
         }
-        rt.config.power_on = true;
     })
 }
 
 /// Sets (or clears, with `None`) the keyboard firmware animation of the active profile.
 #[tauri::command(async)]
 fn update_keyboard_fx(
+    profile_id: String,
     fx: Option<KeyboardHwEffect>,
     window: WebviewWindow,
     state: State<'_, SharedState>,
 ) -> Result<BootstrapState, String> {
     state.mutate_and_wake(window.app_handle(), Some(window.label()), |rt| {
-        if let Some(profile) = rt.config.active_profile_mut() {
+        if let Some(profile) = rt.begin_edit(&profile_id) {
             profile.keyboard_fx = fx.map(|mut f| {
                 f.mode = f.mode.clamp(2, 19);
                 f.speed = f.speed.clamp(1, 5);
@@ -578,6 +745,118 @@ fn update_keyboard_fx(
             });
         }
     })
+}
+
+#[tauri::command(async)]
+fn profile_action(
+    action: String,
+    profile_id: String,
+    value: String,
+    window: WebviewWindow,
+    state: State<'_, SharedState>,
+) -> Result<BootstrapState, String> {
+    let app = window.app_handle();
+    let snap = state.mutate_and_wake(app, Some(window.label()), |rt| {
+        if profile_id != rt.effective.active_profile_id {
+            return;
+        }
+        let Some(idx) = rt.config.profiles.iter().position(|p| p.id == profile_id) else {
+            return;
+        };
+        let name: String = value
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(42)
+            .collect();
+        match action.as_str() {
+            "save" => {
+                rt.originals.remove(&profile_id);
+            }
+            "undo" => {
+                if let Some(original) = rt.originals.remove(&profile_id) {
+                    rt.config.profiles[idx] = original;
+                }
+            }
+            "rename" if !name.is_empty() => {
+                if let Some(original) = rt.originals.get_mut(&profile_id) {
+                    original.name.clone_from(&name);
+                }
+                rt.config.profiles[idx].name = name;
+            }
+            "new" | "copy" | "preset" if !name.is_empty() => {
+                let mut item = rt.config.profiles[idx].clone();
+                if action == "new" {
+                    item.effect = EffectParams {
+                        kind: EffectKind::Solid,
+                        ..EffectParams::default()
+                    };
+                    item.brightness = 100;
+                    item.keyboard_fx = None;
+                }
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                item.id = format!("{action}-{timestamp}");
+                item.name = name;
+                if action == "preset" {
+                    rt.config.presets.push(item);
+                } else {
+                    // Save As commits the draft under a new ID. Switching back must
+                    // show the original saved profile.
+                    if action == "copy"
+                        && let Some(original) = rt.originals.remove(&profile_id)
+                    {
+                        rt.config.profiles[idx] = original;
+                    }
+                    let id = item.id.clone();
+                    rt.config.profiles.push(item);
+                    apply_profile_selection(rt, &id);
+                }
+            }
+            "delete"
+                if rt.config.profiles.len() > 1
+                    && !rt
+                        .config
+                        .automation
+                        .app_rules
+                        .iter()
+                        .any(|rule| rule.profile_id == profile_id) =>
+            {
+                rt.config.profiles.remove(idx);
+                rt.originals.remove(&profile_id);
+                let id = rt.config.profiles[0].id.clone();
+                apply_profile_selection(rt, &id);
+            }
+            "favorite" => {
+                if rt.config.favorites.contains(&value) {
+                    rt.config.favorites.retain(|id| id != &value);
+                } else {
+                    rt.config.favorites.push(value);
+                }
+            }
+            "remove_preset" => {
+                rt.config.presets.retain(|p| p.id != value);
+                rt.config.favorites.retain(|id| id != &value);
+            }
+            "apply" => {
+                if let Some(preset) = rt.config.presets.iter().find(|p| p.id == value).cloned()
+                    && let Some(p) = rt.begin_edit(&profile_id)
+                {
+                    p.effect = preset.effect;
+                    p.brightness = preset.brightness;
+                    p.keyboard_fx = preset.keyboard_fx;
+                    rt.config.power_on = true;
+                }
+            }
+            _ => {}
+        }
+    })?;
+    if matches!(action.as_str(), "new" | "copy" | "rename" | "delete") {
+        refresh_tray_menu(app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(async)]
@@ -643,8 +922,16 @@ fn update_ui_prefs(
     window: WebviewWindow,
     state: State<'_, SharedState>,
 ) -> Result<BootstrapState, String> {
-    let snap = state.mutate_and_save(window.app_handle(), Some(window.label()), |rt| {
+    let snap = state.mutate_and_wake(window.app_handle(), Some(window.label()), |rt| {
+        let old = &rt.config.ui;
+        let refresh_rule = old.auto_games != prefs.auto_games
+            || old.keep_ambilight != prefs.keep_ambilight
+            || old.extra_games != prefs.extra_games;
+        rt.auto.foreground(&rt.foreground, &prefs);
         rt.config.ui = prefs;
+        if refresh_rule {
+            rt.resolve_rule();
+        }
     })?;
     refresh_tray_menu(window.app_handle());
     Ok(snap)
@@ -671,6 +958,7 @@ fn update_automation(
     // Night mode / brightness caps may change what reaches the LEDs.
     state.mutate_and_wake(app, Some(window.label()), |rt| {
         rt.config.automation = automation;
+        rt.resolve_rule();
     })
 }
 
@@ -679,7 +967,11 @@ fn update_automation(
 fn sync_autostart(app: &AppHandle, want: bool) -> bool {
     let autolaunch = app.autolaunch();
     // Re-enabling also refreshes the path after the installer moved the exe.
-    let _ = if want { autolaunch.enable() } else { autolaunch.disable() };
+    let _ = if want {
+        autolaunch.enable()
+    } else {
+        autolaunch.disable()
+    };
     autolaunch.is_enabled().unwrap_or(want)
 }
 
@@ -698,7 +990,10 @@ fn import_hub_presets(
     let snap = state.mutate_and_save(window.app_handle(), Some(window.label()), |rt| {
         rt.config.imported_hub_presets = items;
     })?;
-    Ok(HubImportResponse { state: snap, report })
+    Ok(HubImportResponse {
+        state: snap,
+        report,
+    })
 }
 
 #[tauri::command(async)]
@@ -708,6 +1003,7 @@ fn refresh_devices(
 ) -> Result<BootstrapState, String> {
     state.mutate_and_wake(window.app_handle(), Some(window.label()), |rt| {
         rt.devices.reconnect_all();
+        rt.keyboard_hw_sent = None;
     })
 }
 
@@ -717,8 +1013,18 @@ fn subscribe_canvas_preview(
     state: State<'_, SharedState>,
 ) -> Result<(), String> {
     let mut guard = state.runtime.lock().map_err(|_| "runtime lock poisoned")?;
-    let _ = channel.send(InvokeResponseBody::Raw(guard.engine.canvas.pixels.clone()));
     guard.preview_channel = Some(channel);
+    guard.publish_preview();
+    Ok(())
+}
+
+#[tauri::command]
+fn preview_mode(full: bool, visible: bool, state: State<'_, SharedState>) -> Result<(), String> {
+    let mut guard = state.runtime.lock().map_err(|_| "runtime lock poisoned")?;
+    guard.preview_full = full;
+    guard.preview_visible = visible;
+    guard.publish_preview();
+    let _ = state.wake.send(());
     Ok(())
 }
 
@@ -758,13 +1064,40 @@ fn quit_app_command(app: AppHandle) {
 
 fn profile_label(locale: Locale, id: &str, fallback: &str) -> String {
     let pt = matches!(locale, Locale::PtBr);
+    if !id.eq_ignore_ascii_case(fallback) {
+        return fallback.to_owned();
+    }
     match id {
-        "work" => if pt { "Trabalho" } else { "Work" },
+        "work" => {
+            if pt {
+                "Trabalho"
+            } else {
+                "Work"
+            }
+        }
         "gaming" => "Gaming",
         "ambilight" => "Ambilight",
-        "audio" => if pt { "Áudio" } else { "Audio" },
-        "night" => if pt { "Noturno" } else { "Night" },
-        "off" => if pt { "Apagar" } else { "Off" },
+        "audio" => {
+            if pt {
+                "Áudio"
+            } else {
+                "Audio"
+            }
+        }
+        "night" => {
+            if pt {
+                "Noturno"
+            } else {
+                "Night"
+            }
+        }
+        "off" => {
+            if pt {
+                "Apagar"
+            } else {
+                "Off"
+            }
+        }
         _ => fallback,
     }
     .to_string()
@@ -819,14 +1152,22 @@ fn build_tray_menu(
     let open_item = MenuItem::with_id(
         app,
         "open_studio",
-        if pt { "Abrir RGBStuff Studio" } else { "Open RGBStuff Studio" },
+        if pt {
+            "Abrir RGBStuff Studio"
+        } else {
+            "Open RGBStuff Studio"
+        },
         true,
         None::<&str>,
     )?;
     let toggle_item = MenuItem::with_id(
         app,
         "toggle_power",
-        if pt { "Ligar / desligar RGB" } else { "Toggle RGB" },
+        if pt {
+            "Ligar / desligar RGB"
+        } else {
+            "Toggle RGB"
+        },
         true,
         None::<&str>,
     )?;
@@ -844,19 +1185,47 @@ fn build_tray_menu(
             )
         })
         .collect::<tauri::Result<Vec<_>>>()?;
-    let profile_refs: Vec<&dyn IsMenuItem<Wry>> =
-        profile_items.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
-    let profiles = Submenu::with_items(app, if pt { "Perfis" } else { "Profiles" }, true, &profile_refs)?;
+    let profile_refs: Vec<&dyn IsMenuItem<Wry>> = profile_items
+        .iter()
+        .map(|i| i as &dyn IsMenuItem<Wry>)
+        .collect();
+    let profiles = Submenu::with_items(
+        app,
+        if pt { "Perfis" } else { "Profiles" },
+        true,
+        &profile_refs,
+    )?;
 
     let brightness_items = [25u8, 50, 75, 100]
         .iter()
-        .map(|b| MenuItem::with_id(app, format!("brightness:{b}"), format!("{b}%"), true, None::<&str>))
+        .map(|b| {
+            MenuItem::with_id(
+                app,
+                format!("brightness:{b}"),
+                format!("{b}%"),
+                true,
+                None::<&str>,
+            )
+        })
         .collect::<tauri::Result<Vec<_>>>()?;
-    let brightness_refs: Vec<&dyn IsMenuItem<Wry>> =
-        brightness_items.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
-    let brightness = Submenu::with_items(app, if pt { "Brilho" } else { "Brightness" }, true, &brightness_refs)?;
+    let brightness_refs: Vec<&dyn IsMenuItem<Wry>> = brightness_items
+        .iter()
+        .map(|i| i as &dyn IsMenuItem<Wry>)
+        .collect();
+    let brightness = Submenu::with_items(
+        app,
+        if pt { "Brilho" } else { "Brightness" },
+        true,
+        &brightness_refs,
+    )?;
 
-    let quit_item = MenuItem::with_id(app, "quit", if pt { "Sair" } else { "Quit" }, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        if pt { "Sair" } else { "Quit" },
+        true,
+        None::<&str>,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
@@ -893,7 +1262,11 @@ fn refresh_tray_menu(app: &AppHandle) {
         let Ok(rt) = state.runtime.lock() else {
             return;
         };
-        (rt.config.clone(), rt.devices.snapshots(), rt.available_update.clone())
+        (
+            rt.config.clone(),
+            rt.devices.snapshots(),
+            rt.available_update.clone(),
+        )
     };
     if let Ok(menu) = build_tray_menu(app, &config, &devices, update.as_ref()) {
         let _ = tray.set_menu(Some(menu));
@@ -909,8 +1282,6 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         "toggle_power" => {
             let _ = state.mutate_and_wake(app, None, |rt| {
                 rt.config.power_on = !rt.config.power_on;
-                rt.pre_lock_power = None;
-                rt.pre_idle_power = None;
             });
         }
         "quit" => quit_app(app),
@@ -930,7 +1301,6 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
             {
                 let _ = state.mutate_and_wake(app, None, |rt| {
                     rt.config.global_brightness = b.min(100);
-                    rt.config.power_on = true;
                 });
             }
         }
@@ -976,7 +1346,12 @@ fn battery_notifications(app: &AppHandle, rt: &mut CoreRuntime) -> String {
                         Locale::PtBr => format!("{} está com {}% de bateria.", dev.name, pct),
                         Locale::EnUs => format!("{} battery is at {}%.", dev.name, pct),
                     };
-                    let _ = app.notification().builder().title("RGBStuff").body(body).show();
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("RGBStuff")
+                        .body(body)
+                        .show();
                 }
                 rt.battery_alert_levels.insert(dev.id, new_level);
             }
@@ -1007,7 +1382,7 @@ async fn check_update_inner(app: &AppHandle) -> Result<Option<UpdateInfo>, Strin
         let mut rt = state.runtime.lock().map_err(|_| "runtime lock poisoned")?;
         let newly_found = info.is_some() && rt.available_update != info;
         rt.available_update = info.clone();
-        (rt.snapshot(false), newly_found, rt.config.locale)
+        (rt.snapshot(), newly_found, rt.config.locale)
     };
     broadcast_state(app, &snap, None);
     refresh_tray_menu(app);
@@ -1022,7 +1397,12 @@ async fn check_update_inner(app: &AppHandle) -> Result<Option<UpdateInfo>, Strin
                 u.version
             ),
         };
-        let _ = app.notification().builder().title("RGBStuff").body(body).show();
+        let _ = app
+            .notification()
+            .builder()
+            .title("RGBStuff")
+            .body(body)
+            .show();
     }
     Ok(info)
 }
@@ -1115,27 +1495,55 @@ fn spawn_engine_loop(
                     if telemetry_due.is_some_and(|t| Instant::now() >= t) {
                         telemetry_due = None;
                         tooltip = Some(battery_notifications(&app, &mut rt));
-                        broadcast_state(&app, &rt.snapshot(false), None);
+                        broadcast_state(&app, &rt.snapshot(), None);
                     }
-                    if rt.engine.should_tick(&rt.config) {
+                    if rt.auto.due() {
+                        let before = rt.auto.reason(&rt.config.ui);
+                        let load = if rt.config.ui.auto_cpu {
+                            rt.cpu_sampler.load()
+                        } else {
+                            0.0
+                        };
+                        rt.auto.poll(load);
+                        if before != rt.auto.reason(&rt.config.ui) {
+                            rt.recompute();
+                            rt.engine.mark_needs_apply();
+                            broadcast_state(&app, &rt.snapshot(), None);
+                        }
+                    }
+                    if rt.should_tick() {
                         rt.apply_tick(false);
+                    } else if rt.screen_sampler.is_running() || rt.audio_sampler.is_running() {
+                        rt.sync_capture_providers();
                     }
                     if rt
                         .config_dirty_since
-                        .is_some_and(|t| t.elapsed() >= SAVE_DEBOUNCE)
+                        .is_some_and(|t| t.elapsed() >= rt.save_delay())
                     {
+                        let had_error = rt.save_error.is_some();
                         rt.save_config();
+                        if had_error != rt.save_error.is_some() {
+                            broadcast_state(&app, &rt.snapshot(), None);
+                        }
                     }
 
-                    let dynamic = rt.engine.should_tick(&rt.config);
+                    let dynamic = rt.should_tick();
                     let mut wait = if dynamic {
                         // Fixed cadence: the tick's own work counts against the frame.
-                        DYNAMIC_TICK.saturating_sub(tick_start.elapsed())
+                        Duration::from_secs_f64(1.0 / rt.effective.ui.performance.rates().0 as f64)
+                            .saturating_sub(tick_start.elapsed())
                     } else {
-                        Duration::from_secs(60)
+                        if rt.engine.should_tick(&rt.effective)
+                            || rt.config.ui.auto_cpu
+                            || rt.auto.reason(&rt.config.ui).is_some()
+                        {
+                            Duration::from_secs(1)
+                        } else {
+                            Duration::from_secs(60)
+                        }
                     };
                     if let Some(t) = rt.config_dirty_since {
-                        wait = wait.min(SAVE_DEBOUNCE.saturating_sub(t.elapsed()));
+                        wait = wait.min(rt.save_delay().saturating_sub(t.elapsed()));
                     }
                     if let Some(t) = telemetry_due {
                         wait = wait.min(t.saturating_duration_since(Instant::now()));
@@ -1185,76 +1593,33 @@ fn spawn_automation_loop(
             let mut changed = false;
             if let Ok(mut rt) = runtime.lock() {
                 match ev {
-                    AutomationEvent::SessionLocked => {
-                        if rt.config.automation.auto_off_on_lock && rt.pre_lock_power.is_none() {
-                            rt.pre_lock_power = Some(rt.config.power_on);
-                            rt.config.power_on = false;
-                            changed = true;
-                        }
-                    }
-                    AutomationEvent::SessionUnlocked => {
-                        if let Some(prev) = rt.pre_lock_power.take() {
-                            rt.config.power_on = prev;
-                            changed = true;
-                        }
-                    }
+                    AutomationEvent::SessionLocked => rt.locked = true,
+                    AutomationEvent::SessionUnlocked => rt.locked = false,
                     AutomationEvent::SystemResumed => {
                         rt.devices.reconnect_all();
-                        changed = true;
+                        rt.keyboard_hw_sent = None;
                     }
-                    AutomationEvent::IdleChanged(idle) => {
-                        if idle && rt.config.automation.idle_timeout_mins > 0 {
-                            if rt.pre_idle_power.is_none() {
-                                rt.pre_idle_power = Some(rt.config.power_on);
-                                rt.config.power_on = false;
-                                changed = true;
-                            }
-                        } else if !idle {
-                            if let Some(prev) = rt.pre_idle_power.take() {
-                                rt.config.power_on = prev;
-                                changed = true;
-                            }
-                        }
-                    }
+                    AutomationEvent::IdleChanged(idle) => rt.idle = idle,
                     AutomationEvent::ForegroundAppChanged(exe) => {
-                        let matched_rule = rt
-                            .config
-                            .automation
-                            .app_rules
-                            .iter()
-                            .find(|r| r.enabled && normalize_exe_match(&r.executable, &exe))
-                            .cloned();
-
-                        if let Some(rule) = matched_rule {
-                            if rt.config.profiles.iter().any(|p| p.id == rule.profile_id) {
-                                if rt.pre_rule_profile_id.is_none() {
-                                    rt.pre_rule_profile_id = Some(rt.config.active_profile_id.clone());
-                                }
-                                if rt.config.active_profile_id != rule.profile_id {
-                                    rt.config.active_profile_id = rule.profile_id;
-                                    changed = true;
-                                }
-                                rt.active_rule_app = Some(exe);
-                            }
-                        } else if let Some(prev_profile) = rt.pre_rule_profile_id.take() {
-                            rt.active_rule_app = None;
-                            if rt.config.active_profile_id != prev_profile {
-                                rt.config.active_profile_id = prev_profile;
-                                changed = true;
-                            }
+                        let before = (rt.active_rule_app.clone(), rt.auto.reason(&rt.config.ui));
+                        rt.foreground = exe;
+                        let CoreRuntime {
+                            auto,
+                            foreground,
+                            config,
+                            ..
+                        } = &mut *rt;
+                        auto.foreground(foreground, &config.ui);
+                        rt.resolve_rule();
+                        if before == (rt.active_rule_app.clone(), rt.auto.reason(&rt.config.ui)) {
+                            continue;
                         }
                     }
-                    AutomationEvent::NightModeChanged(active) => {
-                        if rt.night_mode_active != active {
-                            rt.night_mode_active = active;
-                            changed = true;
-                        }
-                    }
+                    AutomationEvent::NightModeChanged(active) => rt.night_mode_active = active,
                 }
-
-                if changed {
-                    rt.engine.mark_needs_apply();
-                }
+                rt.recompute();
+                rt.engine.mark_needs_apply();
+                changed = true;
             }
             if changed {
                 let _ = wake.send(());
@@ -1268,7 +1633,10 @@ fn spawn_automation_loop(
 pub fn run() {
     let config_path =
         AppConfig::default_config_path().unwrap_or_else(|_| PathBuf::from("rgbstuff.toml"));
-    let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
+    let (config, save_error) = match AppConfig::load_or_default(&config_path) {
+        Ok(config) => (config, None),
+        Err(err) => (AppConfig::default(), Some(err.to_string())),
+    };
     let initial_automation = config.automation.clone();
     let devices = DeviceManager::new(config.aura_argb_led_counts);
     let mut engine = LightingEngine::new();
@@ -1276,7 +1644,17 @@ pub fn run() {
 
     let runtime = Arc::new(Mutex::new(CoreRuntime {
         config_path,
+        effective: config.clone(),
         config,
+        locked: false,
+        idle: false,
+        auto: AutoEco::default(),
+        foreground: String::new(),
+        read_only: save_error.is_some(),
+        save_error,
+        originals: HashMap::new(),
+        preview_full: false,
+        preview_visible: false,
         engine,
         devices,
         screen_sampler: ScreenSampler::new(),
@@ -1286,9 +1664,6 @@ pub fn run() {
         preview_channel: None,
         last_preview: Instant::now(),
         config_dirty_since: None,
-        pre_lock_power: None,
-        pre_idle_power: None,
-        pre_rule_profile_id: None,
         active_rule_app: None,
         night_mode_active: false,
         battery_alert_levels: HashMap::new(),
@@ -1298,6 +1673,7 @@ pub fn run() {
     let (watcher, auto_rx) = AutomationWatcher::start(initial_automation);
 
     if let Ok(mut rt) = runtime.lock() {
+        rt.recompute();
         rt.apply_tick(true);
     }
 
@@ -1329,7 +1705,11 @@ pub fn run() {
                 let mut rt = state.runtime.lock().map_err(|_| "runtime lock poisoned")?;
                 // The config is the source of truth for "start with Windows".
                 let want = rt.config.automation.start_with_windows;
-                let actual = sync_autostart(&handle, want);
+                let actual = if rt.read_only {
+                    want
+                } else {
+                    sync_autostart(&handle, want)
+                };
                 if actual != want {
                     rt.config.automation.start_with_windows = actual;
                     rt.save_config();
@@ -1382,6 +1762,7 @@ pub fn run() {
             select_profile,
             update_effect,
             update_keyboard_fx,
+            profile_action,
             update_placement,
             update_aura_led_counts,
             set_locale,
@@ -1391,6 +1772,7 @@ pub fn run() {
             import_hub_presets,
             refresh_devices,
             subscribe_canvas_preview,
+            preview_mode,
             open_studio,
             window_minimize,
             window_toggle_maximize,
@@ -1404,7 +1786,10 @@ pub fn run() {
         .run(|_app, event| {
             // Closing the last window must not end the process: RGBStuff lives
             // in the tray. Only an explicit exit (tray "Quit", app.exit) has a code.
-            if let RunEvent::ExitRequested { code: None, api, .. } = event {
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
                 api.prevent_exit();
             }
         });

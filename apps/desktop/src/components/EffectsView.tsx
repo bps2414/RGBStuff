@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { profileLabel } from "../lib/tauri";
 import { Keyboard, Zap } from "lucide-react";
 import type { EffectKind } from "../i18n";
 import type { KeyboardHwEffect } from "../lib/tauri";
@@ -11,7 +13,7 @@ export function EffectsView() {
   const profile = useActiveProfile();
   if (!state || !profile) return null;
   const on = state.config.power_on;
-  const profileName = t.presets[profile.id] ?? profile.name;
+  const profileName = profileLabel(profile, t.presets);
   const hasKeyboard = state.devices.some((d) => d.kind === "keyboard" && d.connected);
 
   const card = (kind: EffectKind) => {
@@ -53,11 +55,12 @@ export function EffectsView() {
         <p className="text-xs text-zinc-400">{t.effects.subtitle}</p>
       </div>
 
+      <ProfileTools key={profile.id} />
       <Panel title={t.effects.scenesTitle} desc={t.effects.scenesDesc}>
         <SceneGrid />
       </Panel>
 
-      <div className="grid min-h-0 grid-cols-1 gap-4 xl:grid-cols-[1fr_340px]">
+      <div className="grid shrink-0 grid-cols-1 gap-4 xl:grid-cols-[1fr_340px]">
         <Panel title={t.effects.allEffects}>
           <div className="flex flex-col gap-4">
             {EFFECT_GROUPS.map((g) => (
@@ -90,6 +93,55 @@ export function EffectsView() {
           {hasKeyboard && <KeyboardFxPanel />}
         </div>
       </div>
+    </div>
+  );
+}
+
+function ProfileTools() {
+  const { state, t, profileAction } = useAppStore();
+  const profile = useActiveProfile();
+  const [action, setAction] = useState<"new" | "copy" | "rename" | "delete" | "preset" | null>(null);
+  const [name, setName] = useState("");
+  if (!state || !profile) return null;
+  const { config, editing } = state;
+  const pt = config.locale === "pt-BR";
+  const label = profileLabel(profile, t.presets);
+  const inUse = config.automation.app_rules.some((rule) => rule.profile_id === profile.id);
+  const labels = pt
+    ? { new: "Novo perfil", copy: editing ? "Salvar como" : "Duplicar", rename: "Renomear", preset: "Criar preset", delete: "Excluir" }
+    : { new: "New profile", copy: editing ? "Save as" : "Duplicate", rename: "Rename", preset: "Create preset", delete: "Delete" };
+  const button = "studio-btn rounded-lg border border-white/10 px-2.5 py-1.5 text-xs hover:bg-white/10 disabled:opacity-40";
+  return (
+    <div className="studio-panel flex shrink-0 flex-col gap-3 rounded-2xl p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-auto text-sm font-semibold">{label} · {t.effects.items[profile.effect.kind].name}</span>
+        {editing && <>
+          <span className="text-xs text-amber-200">{pt ? "Prévia sem salvar" : "Unsaved preview"}</span>
+          <button className={button} onClick={() => profileAction("undo")}>{pt ? "Desfazer" : "Undo"}</button>
+          <button className={button + " btn-primary"} onClick={() => profileAction("save")}>{pt ? "Salvar" : "Save"}</button>
+        </>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {(["new", "copy", "rename", "preset", "delete"] as const).map((op) =>
+          <button key={op} className={button} disabled={op === "delete" && (config.profiles.length === 1 || inUse)}
+            title={op === "delete" && inUse ? (pt ? "Remova as regras deste perfil primeiro" : "Remove profile rules first") : labels[op]}
+            onClick={() => { setAction(op); setName(op === "rename" ? label : ""); }}>
+            {labels[op]}
+          </button>)}
+      </div>
+      {action && <form className="flex items-center gap-2" onSubmit={(event) => {
+        event.preventDefault();
+        if (action !== "delete" && !name.trim()) return;
+        void profileAction(action, name.trim());
+        setAction(null);
+      }}>
+        {action === "delete" ? <span className="text-xs">{labels.delete} “{label}”?</span> :
+          <input className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/25 px-3 py-1.5 text-sm" autoFocus required
+            aria-label={labels[action]} maxLength={42} value={name} placeholder={pt ? "Nome" : "Name"}
+            onChange={(event) => setName(event.target.value)} />}
+        <button className={button} type="submit">{labels[action]}</button>
+        <button className={button} type="button" onClick={() => setAction(null)}>{pt ? "Cancelar" : "Cancel"}</button>
+      </form>}
     </div>
   );
 }

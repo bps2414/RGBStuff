@@ -183,9 +183,33 @@ pub enum CloseAction {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Performance {
+    Eco,
+    #[default]
+    Balanced,
+    Smooth,
+}
+
+impl Performance {
+    pub fn rates(self) -> (u8, u8, u8) {
+        match self {
+            Self::Eco => (30, 15, 10),
+            Self::Balanced => (60, 30, 15),
+            Self::Smooth => (60, 60, 30),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
+    pub performance: Performance,
+    pub auto_games: bool,
+    pub keep_ambilight: bool,
+    pub auto_cpu: bool,
+    pub extra_games: Vec<String>,
     pub close_action: CloseAction,
     /// The "still running in the tray" notice is shown only once.
     pub tray_hint_shown: bool,
@@ -198,6 +222,11 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            performance: Performance::Balanced,
+            auto_games: true,
+            keep_ambilight: true,
+            auto_cpu: true,
+            extra_games: Vec::new(),
             close_action: CloseAction::Tray,
             tray_hint_shown: false,
             tray_battery_devices: Vec::new(),
@@ -206,7 +235,7 @@ impl Default for UiPrefs {
     }
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -217,6 +246,10 @@ pub struct AppConfig {
     pub active_profile_id: String,
     pub aura_argb_led_counts: [usize; 2],
     pub profiles: Vec<LightingProfile>,
+    #[serde(default)]
+    pub presets: Vec<LightingProfile>,
+    #[serde(default)]
+    pub favorites: Vec<String>,
     pub placements: Vec<DevicePlacement>,
     pub automation: AutomationConfig,
     #[serde(default)]
@@ -234,6 +267,8 @@ impl Default for AppConfig {
             global_brightness: 100,
             active_profile_id: "work".to_string(),
             aura_argb_led_counts: [16, 16],
+            presets: Vec::new(),
+            favorites: Vec::new(),
             profiles: vec![
                 LightingProfile {
                     id: "work".to_string(),
@@ -305,20 +340,6 @@ impl Default for AppConfig {
                     },
                     keyboard_fx: None,
                 },
-                LightingProfile {
-                    id: "off".to_string(),
-                    name: "Off".to_string(),
-                    brightness: 0,
-                    effect: EffectParams {
-                        kind: EffectKind::Off,
-                        primary_color: Rgb::BLACK,
-                        secondary_color: Rgb::BLACK,
-                        speed: 1,
-                        angle_deg: 0.0,
-                        scale: 100,
-                    },
-                    keyboard_fx: None,
-                },
             ],
             placements: vec![
                 DevicePlacement {
@@ -380,14 +401,32 @@ impl AppConfig {
 
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {
-            let cfg = Self::default();
+            // New installations start with one profile and no surprise focus overrides.
+            let mut cfg = Self::default();
+            cfg.profiles.truncate(1);
+            cfg.automation.app_rules.clear();
             cfg.save_atomic(path)?;
             return Ok(cfg);
         }
         let raw = fs::read_to_string(path)?;
         let mut parsed: Self = toml::from_str(&raw)?;
+        if parsed.schema_version > CURRENT_SCHEMA_VERSION || parsed.profiles.is_empty() {
+            return Err(ConfigError::Invalid);
+        }
+        if parsed.schema_version == CURRENT_SCHEMA_VERSION
+            && parsed
+                .profiles
+                .iter()
+                .all(|p| p.id != parsed.active_profile_id)
+        {
+            return Err(ConfigError::Invalid);
+        }
         if parsed.migrate() {
-            let _ = parsed.save_atomic(path);
+            let backup = path.with_extension("toml.pre-v3");
+            if !backup.exists() {
+                fs::copy(path, backup)?;
+            }
+            parsed.save_atomic(path)?;
         }
         Ok(parsed)
     }
@@ -408,6 +447,22 @@ impl AppConfig {
                 }
             }
         }
+        self.profiles.retain(|p| p.id != "off");
+        if self.profiles.is_empty() {
+            self.profiles = Self::default().profiles;
+        }
+        for profile in &mut self.profiles {
+            if profile.effect.kind == EffectKind::Off {
+                if self.active_profile_id == profile.id {
+                    self.power_on = false;
+                }
+                profile.effect.kind = EffectKind::Solid;
+            }
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+            self.power_on = false;
+            self.active_profile_id = self.profiles[0].id.clone();
+        }
         self.schema_version = CURRENT_SCHEMA_VERSION;
         true
     }
@@ -426,6 +481,8 @@ impl AppConfig {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("Unsupported configuration version or empty profile list")]
+    Invalid,
     #[error("unable to determine user config directory")]
     NoConfigDirectory,
     #[error("I/O error: {0}")]

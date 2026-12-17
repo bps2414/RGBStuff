@@ -1,3 +1,4 @@
+import { previewMode, profileLabel } from "../lib/tauri";
 import { Cpu, Grid2x2, Minus, Moon, Power, Settings, SlidersHorizontal, Sparkles, Square, Sun, X, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AutomationsView } from "../components/AutomationsView";
@@ -14,8 +15,15 @@ type TabId = "canvas" | "effects" | "devices" | "automations" | "settings";
 const TABS: TabId[] = ["canvas", "effects", "devices", "automations", "settings"];
 
 export function StudioApp() {
-  const { state, t, setPower, setBrightness, selectProfile } = useAppStore();
+  const { state, t, setPower, setBrightness, selectProfile, profileAction } = useAppStore();
   const [tab, setTab] = useState<TabId>("effects");
+
+  useEffect(() => {
+    const sync = () => previewMode(tab === "canvas", !document.hidden);
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, [tab]);
 
   // Ctrl+1..5 switches tabs, Ctrl+Shift+L toggles the lights.
   useEffect(() => {
@@ -43,7 +51,8 @@ export function StudioApp() {
       ? t.engine.off
       : engine_status.mode === "static_zero_cpu"
         ? t.engine.staticZeroCpu
-        : t.engine.dynamicFps;
+        : state.eco_reason ? "Eco · " + (state.eco_reason === "cpu" ? "CPU" : (config.locale === "pt-BR" ? "Jogo" : "Game"))
+          : t.engine.dynamicFps.replace("{fps}", String(engine_status.fps));
 
   const navItems: Array<{ id: TabId; label: string; Icon: typeof Grid2x2 }> = [
     { id: "canvas", label: t.nav.canvas, Icon: Grid2x2 },
@@ -128,6 +137,9 @@ export function StudioApp() {
         </div>
       </header>
 
+      {state.save_error && <div role="alert" className="bg-rose-950 px-4 py-2 text-xs text-rose-200">
+        {config.locale === "pt-BR" ? "Configuração não salva" : "Configuration not saved"} · {state.save_error}
+      </div>}
       <div className="flex min-h-0 flex-1">
         {/* Sidebar */}
         <aside className="flex w-60 shrink-0 flex-col gap-4 border-r border-white/[0.06] p-3">
@@ -151,7 +163,7 @@ export function StudioApp() {
             <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500">{t.app.profiles}</div>
             <div className="space-y-0.5">
               {config.profiles.map((p) => {
-                const active = config.active_profile_id === p.id && (config.power_on || p.id === "off");
+                const active = config.active_profile_id === p.id;
                 return (
                   <button
                     key={p.id}
@@ -165,14 +177,25 @@ export function StudioApp() {
                       className={`fx-thumb h-4 w-4 shrink-0 rounded-md border border-white/15 ${active ? "live-ring" : ""}`}
                       style={{ background: effectBackground(p.effect) }}
                     />
-                    <span className="flex-1 truncate text-left">{t.presets[p.id] ?? p.name}</span>
-                    {p.id !== "off" && <span className="text-[10px] text-zinc-500">{t.effects.items[p.effect.kind].name}</span>}
+                    <span className="flex-1 truncate text-left">{profileLabel(p, t.presets)}</span>
+                    <span className="text-[10px] text-zinc-500">{active && state.editing ? "● " : ""}{t.effects.items[p.effect.kind].name}</span>
                   </button>
                 );
               })}
             </div>
           </div>
 
+          {state.editing && tab !== "effects" && (
+            <div className="flex items-center justify-between gap-2 px-1 text-xs">
+              <span className="text-amber-200">{config.locale === "pt-BR" ? "Prévia" : "Preview"}</span>
+              <button className="studio-btn px-1 py-1" onClick={() => profileAction("undo")}>
+                {config.locale === "pt-BR" ? "Desfazer" : "Undo"}
+              </button>
+              <button className="studio-btn btn-primary rounded-md px-2 py-1" onClick={() => profileAction("save")}>
+                {config.locale === "pt-BR" ? "Salvar" : "Save"}
+              </button>
+            </div>
+          )}
           {/* Global brightness */}
           <div className="studio-panel rounded-xl p-3">
             <Slider
